@@ -307,8 +307,15 @@ fi
 
 tcc_reset_failed=0
 if [ "$reset_tcc" = "1" ]; then
+    lsreg="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    if [ -x "$lsreg" ]; then
+        "$lsreg" -f "$target_app" >/dev/null 2>&1 || true
+    fi
     if ! /usr/bin/tccutil reset Accessibility com.nous.translator >/dev/null 2>&1; then
-        tcc_reset_failed=1
+        /bin/sleep 0.8
+        if ! /usr/bin/tccutil reset Accessibility com.nous.translator >/dev/null 2>&1; then
+            tcc_reset_failed=1
+        fi
     fi
 fi
 
@@ -882,7 +889,7 @@ private final class UpdaterRedirectGuard: NSObject, URLSessionTaskDelegate, @unc
         guard let reqOutput = try? await runProcessOutput("/usr/bin/codesign", arguments: ["-d", "-r-", installedApp.path]),
               let range = reqOutput.range(of: "designated =>") else { return true }
         let requirement = String(reqOutput[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !requirement.isEmpty else { return true }
+        guard !requirement.isEmpty, !requirement.contains("cdhash") else { return true }
         do {
             try await runProcess("/usr/bin/codesign", arguments: ["--verify", "-R=\(requirement)", candidateApp.path])
             return false

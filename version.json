@@ -1,8 +1,8 @@
 {
   "version": "0.7.0",
-  "build": 12,
-  "release": "0.7.0-beta.2",
-  "channel": "preview",
+  "build": 13,
+  "release": "0.7.0",
+  "channel": "stable",
   "minimum_macos": "14.0",
   "architecture": "arm64"
 }

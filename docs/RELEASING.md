@@ -9,9 +9,9 @@
 | 字段 | 当前值 | 用途 |
 | --- | --- | --- |
 | `version` | `0.7.0` | 应用显示版本。 |
-| `build` | `12` | 应用构建号；新构建递增。 |
-| `release` | `0.7.0-beta.2` | 产物名称及 Git 标签 `v0.7.0-beta.2`。 |
-| `channel` | `preview` | 预览版以 GitHub Pre-release 发布；稳定版使用 `stable`。 |
+| `build` | `13` | 应用构建号；新构建递增。 |
+| `release` | `0.7.0` | 产物名称及 Git 标签 `v0.7.0`。 |
+| `channel` | `stable` | 预览版以 GitHub Pre-release 发布；稳定版使用 `stable`。 |
 | `minimum_macos` | `14.0` | 应用与运行器的最低编译目标，不等于所有版本已经实机验证。 |
 | `architecture` | `arm64` | 当前仅 Apple Silicon。 |
 
@@ -66,7 +66,7 @@ python3 scripts/package-release.py '/tmp/nous-release-build/Nous Translator.app'
 
 先确认 notarytool 返回 **Accepted** 并检查公证日志，再执行 stapler 和后续命令。上面的公证 ZIP 只用于提交给 Apple；最终下载包由打包脚本从已附加公证票据的应用重新生成。不能用 `--build-only` 代替最终公证验证。公证通过后若重新构建或修改应用，应重新签名、公证和打包。流程依据 [Apple 公证文档](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)。
 
-打包完成后再推送对应 `main`，并使用新版本的 `--notes` 文件发布。当前 `0.7.0-beta.2` 尚未完成 Developer ID 签名或 Apple 公证，不能标为已公证稳定版。
+打包完成后再推送对应 `main`，并使用新版本的 `--notes` 文件发布。`0.7.0` 起已配置 `Developer ID Application` 签名与 Apple 公证流程，只有公证通过并装订票据的构建才会发布为 `stable`。
 
 ## 安装验收与真实模型检查
 

@@ -1,7 +1,7 @@
 # Nous Translator 工作约定
 
-- 用户明确要求：每次本机安装/替换新版后，重置本应用的辅助功能授权，避免用户手动删除旧条目后再添加。
-- 使用 `scripts/install-update.py`：退出旧版、备份、替换并验证签名，然后执行 `tccutil reset Accessibility com.nous.translator`，启动新版并打开系统辅助功能权限页面。
+- 本机安装/替换新版使用 `scripts/install-update.py`：退出旧版、备份、替换并验证签名。
+- 当签名身份发生变化（如 ad-hoc 预览版或首次从 ad-hoc 切换到 Developer ID 签名）时，执行 `tccutil reset Accessibility com.nous.translator`，启动新版并打开系统辅助功能权限页面，避免出现勾选却失效的旧条目；当新旧版本均为 `Developer ID Application` 签名且新版满足既有 designated requirement 时，保留现有授权，不执行重置。
 - 仅重置 `com.nous.translator` 的 Accessibility 授权，不使用全局 reset、不重置其他应用，不清除模型、历史、偏好或钥匙串。
 - 系统的允许开关必须由用户操作；不能宣称已经自动授权。重置失败须明确报告。
 - 官方仓库为 `UndefinedWork/nous-translator`。用户已明确授权先发布公开预览版；本次授权取代此前等待本机测试确认后才建仓/发布的约定。

@@ -4,24 +4,24 @@ macOS 菜单栏划词翻译应用 · Selection translation for macOS
 
 选中文字，点击翻译入口，在浮窗中查看译文。默认使用本机模型，也可以分别为翻译和对话选择在线服务。
 
-[下载安装包](https://github.com/UndefinedWork/nous-translator/releases) · [本版更新说明](docs/releases/0.7.0-beta.2.md) · [问题反馈](https://github.com/UndefinedWork/nous-translator/issues)
+[下载安装包](https://github.com/UndefinedWork/nous-translator/releases) · [本版更新说明](docs/releases/0.7.0.md) · [问题反馈](https://github.com/UndefinedWork/nous-translator/issues)
 
 ## 下载与安装
 
-当前版本为 **0.7.0-beta.2 预览版（build 12）**。
+当前版本为 **0.7.0 正式稳定版（build 13）**。
 
 | 项目 | 要求与验证范围 |
 | --- | --- |
 | Mac | Apple Silicon（arm64）；不提供 Intel 版本。 |
 | 系统 | 应用和本地运行器均以 macOS 14.0 为最低编译目标；目前仅在 macOS 27.3 实机验证，其他版本尚未实机验证。 |
 | 本地模型 | 首次下载约 1.3 GB，支持官方 Hugging Face、HF-Mirror 或自定义 HTTPS 镜像（含断点续传与 SHA-256 校验）。权重不包含在安装包中。 |
-| 签名 | 当前是 ad-hoc 签名预览版，尚无 Developer ID 签名，也未通过 Apple 公证。 |
+| 签名 | 已使用 `Developer ID Application` 证书签名（Hardened Runtime）并通过 Apple 公证。 |
 
-1. 在 [GitHub Releases](https://github.com/UndefinedWork/nous-translator/releases) 下载 `Nous-Translator-0.7.0-beta.2-macOS-arm64.dmg`。
+1. 在 [GitHub Releases](https://github.com/UndefinedWork/nous-translator/releases) 下载 `Nous-Translator-0.7.0-macOS-arm64.dmg`。
 2. 打开 DMG，将 **Nous Translator.app** 拖入 **Applications（应用程序）**。
 3. 从“应用程序”打开 Nous Translator。它在屏幕顶部菜单栏显示翻译图标，不常驻 Dock。
 
-如果 macOS 因开发者无法验证或应用未公证而阻止首次打开，请先确认文件来自上述官方 Release。尝试打开后，进入 **系统设置 → 隐私与安全性 → 仍要打开（Open Anyway）**，按提示确认。步骤见 [Apple 官方说明](https://support.apple.com/en-us/102445)。受管理的 Mac 可能不允许此操作；不要关闭 Gatekeeper 或通过终端移除隔离属性来绕过系统检查。
+如从早期未公证的 ad-hoc 预览版（`0.7.0-beta.*` 及更早版本）升级，系统会在最后一次签名身份切换后要求重新允许一次辅助功能权限；此后使用同一 `Developer ID` 签名的版本更新可自动保留权限。
 
 ## 第一次使用
 
