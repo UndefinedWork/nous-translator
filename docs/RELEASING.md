@@ -8,9 +8,9 @@
 
 | 字段 | 当前值 | 用途 |
 | --- | --- | --- |
-| `version` | `0.7.0` | 应用显示版本。 |
-| `build` | `13` | 应用构建号；新构建递增。 |
-| `release` | `0.7.0` | 产物名称及 Git 标签 `v0.7.0`。 |
+| `version` | `0.7.1` | 应用显示版本。 |
+| `build` | `14` | 应用构建号；新构建递增。 |
+| `release` | `0.7.1` | 产物名称及 Git 标签 `v0.7.1`。 |
 | `channel` | `stable` | 预览版以 GitHub Pre-release 发布；稳定版使用 `stable`。 |
 | `minimum_macos` | `14.0` | 应用与运行器的最低编译目标，不等于所有版本已经实机验证。 |
 | `architecture` | `arm64` | 当前仅 Apple Silicon。 |

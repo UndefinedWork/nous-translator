@@ -9,7 +9,7 @@ struct ImageRecognitionSettings: View {
     @AppStorage(AppLanguage.storageKey) private var appLanguage = AppLanguage.system.rawValue
     @State private var configuration = ImageRecognitionConfiguration.load()
     @State private var key = ""
-    @State private var keySaved = false
+    @State private var keyStatus: APIKeyStatus = .missing
     @State private var testing = false
     @State private var status = ""
 
@@ -51,16 +51,11 @@ struct ImageRecognitionSettings: View {
                 }
                 TextField(L10n.text("Image model ID", zh: "图片模型 ID"), text: $configuration.model,
                           prompt: Text(L10n.text("Enter a model that accepts images", zh: "填写支持图片输入的模型 ID")))
-                SecureField("API key", text: $key, prompt: Text(keySaved
-                    ? L10n.text("Saved in Keychain · Leave blank to reuse", zh: "已存于钥匙串 · 留空复用")
-                    : L10n.text("Enter your API key", zh: "输入你的 API Key")))
+                SecureField("API key", text: $key, prompt: Text(keyPrompt))
                 HStack(spacing: 6) {
-                    Label(keySaved
-                          ? L10n.text("API key saved for this address", zh: "当前地址已保存 API Key")
-                          : L10n.text("No saved key for this address", zh: "当前地址未保存 Key"),
-                          systemImage: keySaved ? "checkmark.seal.fill" : "key")
+                    Label(keyStatusText, systemImage: keyStatusSymbol)
                         .font(.caption)
-                        .foregroundStyle(keySaved ? Color.green : Color.secondary)
+                        .foregroundStyle(keyStatusColor)
                     if hasUnsavedChanges {
                         Spacer()
                         Text(L10n.text("Unsaved changes", zh: "有未保存更改"))
@@ -83,10 +78,10 @@ struct ImageRecognitionSettings: View {
                     Button(L10n.text("Remove Saved Key", zh: "删除已保存 Key")) {
                         do {
                             try APIKeyStore.delete(configuration.profile.account)
-                            key = ""; keySaved = false
+                            key = ""; keyStatus = .missing
                             status = L10n.text("Saved key removed for this provider and address.", zh: "已删除当前提供方和地址保存的 Key。")
                         } catch { status = error.localizedDescription }
-                    }.disabled(!keySaved || testing)
+                    }.disabled(keyStatus == .missing || testing)
                 }
                 Spacer()
                 Button(L10n.text("Save Image Recognition", zh: "保存图片识别设置")) { save() }.disabled(testing)
@@ -113,36 +108,76 @@ struct ImageRecognitionSettings: View {
         .id(appLanguage)
         .onAppear {
             configuration = .load()
-            keySaved = configuration.provider != .local && APIKeyStore.hasSavedKey(configuration.profile.account)
+            keyStatus = configuration.provider == .local ? .missing : APIKeyStore.status(configuration.profile.account)
         }
         .onChange(of: configuration.provider) { _, selected in
             configuration = .load(provider: selected)
             key = ""; status = ""
-            keySaved = selected != .local && APIKeyStore.hasSavedKey(configuration.profile.account)
+            keyStatus = selected == .local ? .missing : APIKeyStore.status(configuration.profile.account)
         }
         .onChange(of: configuration.baseURL) { _, _ in
             key = ""; status = ""
-            keySaved = configuration.provider != .local && APIKeyStore.hasSavedKey(configuration.profile.account)
+            keyStatus = configuration.provider == .local ? .missing : APIKeyStore.status(configuration.profile.account)
+        }
+    }
+
+    private var keyPrompt: String {
+        switch keyStatus {
+        case .saved: return L10n.text("Saved in Keychain · Leave blank to reuse", zh: "已存于钥匙串 · 留空复用")
+        case .legacyNeedsReentry: return L10n.text("Re-enter API key once after upgrade", zh: "升级后请重新粘贴 API Key（仅需一次）")
+        case .missing: return L10n.text("Enter your API key", zh: "输入你的 API Key")
+        }
+    }
+    private var keyStatusText: String {
+        switch keyStatus {
+        case .saved: return L10n.text("API key saved for this address", zh: "当前地址已保存 API Key")
+        case .legacyNeedsReentry: return L10n.text("Saved by an earlier version — re-enter and save once to avoid prompts", zh: "检测到旧版 Key，请重新粘贴并保存一次（升级签名版后仅需一次）")
+        case .missing: return L10n.text("No saved key for this address", zh: "当前地址未保存 Key")
+        }
+    }
+    private var keyStatusSymbol: String {
+        switch keyStatus {
+        case .saved: return "checkmark.seal.fill"
+        case .legacyNeedsReentry: return "exclamationmark.triangle.fill"
+        case .missing: return "key"
+        }
+    }
+    private var keyStatusColor: Color {
+        switch keyStatus {
+        case .saved: return .green
+        case .legacyNeedsReentry: return .orange
+        case .missing: return .secondary
         }
     }
 
     @discardableResult private func save() -> Bool {
         do {
             try configuration.validate()
-            if configuration.provider != .local, !key.isEmpty {
-                let entered = key.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !entered.isEmpty else {
-                    throw ModelError.message(L10n.text("Enter a valid API key, or leave the field empty to reuse the saved key.",
-                                                       zh: "请输入有效的 API Key，或留空以复用已保存的 Key。"))
+            if configuration.provider != .local {
+                if !key.isEmpty {
+                    let entered = key.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !entered.isEmpty else {
+                        throw ModelError.message(L10n.text("Enter a valid API key, or leave the field empty to reuse the saved key.",
+                                                           zh: "请输入有效的 API Key，或留空以复用已保存的 Key。"))
+                    }
+                    try APIKeyStore.save(entered, account: configuration.profile.account)
+                    key = ""
+                    keyStatus = .saved
+                } else {
+                    keyStatus = APIKeyStore.status(configuration.profile.account)
                 }
-                try APIKeyStore.save(entered, account: configuration.profile.account)
-                key = ""
-                keySaved = true
+            } else {
+                keyStatus = .missing
             }
             try configuration.save()
-            status = configuration.provider == .local
-                ? L10n.text("Saved. Images will be read on this Mac.", zh: "已保存。图片将在本机使用 Apple Vision 识别。")
-                : L10n.text("Saved. New image requests will use this provider and image model.", zh: "已保存。新图片识别将使用此在线模型。")
+            if configuration.provider == .local {
+                status = L10n.text("Saved. Images will be read on this Mac.", zh: "已保存。图片将在本机使用 Apple Vision 识别。")
+            } else if keyStatus == .legacyNeedsReentry {
+                status = L10n.text("Settings saved. Re-enter and save your API key once to finish upgrading.",
+                                   zh: "配置已保存。请重新粘贴并保存一次 API Key 以完成升级。")
+            } else {
+                status = L10n.text("Saved. New image requests will use this provider and image model.", zh: "已保存。新图片识别将使用此在线模型。")
+            }
             return true
         } catch {
             status = error.localizedDescription

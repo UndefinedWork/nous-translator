@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import Foundation
+import Security
 #if canImport(NousCore)
 @testable import NousCore
 #endif
@@ -211,6 +212,70 @@ import Foundation
         try await Task.sleep(nanoseconds: 100_000_000)
         precondition(!sleepProc.isRunning, "Orphan cleanup must terminate a verified stale subprocess")
 
-        print("PASS: localization, structured/fixed prompts, short-ASCII detection, panel compact sizing, task cancellation & attachment cleanup, clipboard budget & transient markers, streaming cache bypass, error detail redaction, global hotkeys, history search/metadata/delete, download mirrors, dynamic local port, decoupled conversation params and verified orphan cleanup")
+        // 13. APIKeyStore v2 isolation: never reads legacy ACL item, cleans it up on save/delete, replaces cleanly
+        precondition(APIKeyStore.service == "com.nous.translator.api.v2")
+        precondition(APIKeyStore.legacyService == "com.nous.translator.api")
+        let keySuffix = UUID().uuidString
+        let testV2 = "com.nous.translator.api.test.v2." + keySuffix
+        let testV1 = "com.nous.translator.api.test.v1." + keySuffix
+        let testAccount = "openai:https://api.openai.com/v1"
+        defer { try? APIKeyStore.delete(testAccount, service: testV2, legacyService: testV1) }
+        precondition(APIKeyStore.status(testAccount, service: testV2, legacyService: testV1) == .missing)
+        precondition(!APIKeyStore.hasSavedKey(testAccount, service: testV2, legacyService: testV1))
+        let initialRead = try APIKeyStore.read(testAccount, service: testV2, legacyService: testV1)
+        precondition(initialRead.isEmpty)
+
+        func insertLegacyTestKey(_ value: String) {
+            let item: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: testV1,
+                kSecAttrAccount as String: testAccount,
+                kSecValueData as String: Data(value.utf8),
+                kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            ]
+            precondition(SecItemAdd(item as CFDictionary, nil) == errSecSuccess)
+        }
+        func legacyTestKeyExists() -> Bool {
+            let q: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: testV1,
+                kSecAttrAccount as String: testAccount,
+                kSecReturnAttributes as String: true,
+                kSecMatchLimit as String: kSecMatchLimitOne
+            ]
+            return SecItemCopyMatching(q as CFDictionary, nil) == errSecSuccess
+        }
+
+        insertLegacyTestKey("legacy-secret-must-not-be-read")
+        precondition(APIKeyStore.status(testAccount, service: testV2, legacyService: testV1) == .legacyNeedsReentry)
+        precondition(!APIKeyStore.hasSavedKey(testAccount, service: testV2, legacyService: testV1))
+        do {
+            _ = try APIKeyStore.read(testAccount, service: testV2, legacyService: testV1)
+            fatalError("Reading when only a legacy key exists must throw reentryRequiredError instead of fetching legacy data")
+        } catch {
+            precondition(error.localizedDescription == APIKeyStore.reentryRequiredError().localizedDescription)
+        }
+        try APIKeyStore.save("fresh-v2-secret", account: testAccount, service: testV2, legacyService: testV1)
+        precondition(APIKeyStore.status(testAccount, service: testV2, legacyService: testV1) == .saved)
+        precondition(APIKeyStore.hasSavedKey(testAccount, service: testV2, legacyService: testV1))
+        let freshRead = try APIKeyStore.read(testAccount, service: testV2, legacyService: testV1)
+        precondition(freshRead == "fresh-v2-secret")
+        precondition(!legacyTestKeyExists(), "Saving a v2 key must clean up the matching legacy v1 entry")
+
+        try APIKeyStore.save("updated-v2-secret", account: testAccount, service: testV2, legacyService: testV1)
+        let updatedRead = try APIKeyStore.read(testAccount, service: testV2, legacyService: testV1)
+        precondition(updatedRead == "updated-v2-secret")
+
+        try APIKeyStore.delete(testAccount, service: testV2, legacyService: testV1)
+        precondition(APIKeyStore.status(testAccount, service: testV2, legacyService: testV1) == .missing)
+        let deletedRead = try APIKeyStore.read(testAccount, service: testV2, legacyService: testV1)
+        precondition(deletedRead.isEmpty)
+
+        insertLegacyTestKey("orphan-legacy-secret")
+        precondition(APIKeyStore.status(testAccount, service: testV2, legacyService: testV1) == .legacyNeedsReentry)
+        try APIKeyStore.delete(testAccount, service: testV2, legacyService: testV1)
+        precondition(APIKeyStore.status(testAccount, service: testV2, legacyService: testV1) == .missing)
+
+        print("PASS: localization, structured/fixed prompts, short-ASCII detection, panel compact sizing, task cancellation & attachment cleanup, clipboard budget & transient markers, streaming cache bypass, error detail redaction, global hotkeys, history search/metadata/delete, download mirrors, dynamic local port, decoupled conversation params, verified orphan cleanup and APIKeyStore v2 isolation")
     }
 }

@@ -25,6 +25,7 @@ import ApplicationServices
         updateStatusBarBadge()
         rebuildStatusMenu()
         NotificationCenter.default.addObserver(self, selector: #selector(showModels), name: .init("NousShowModels"), object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(showImages), name: .init("NousShowImages"), object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(openHistoryEntry(_:)), name: .init("NousOpenHistoryEntry"), object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(languageChanged), name: UserDefaults.didChangeNotification, object: nil)
 
@@ -171,6 +172,10 @@ import ApplicationServices
     @objc private func showModels() {
         if settingsController == nil { settingsController = SettingsController() }
         settingsController?.present(models: true)
+    }
+    @objc private func showImages() {
+        if settingsController == nil { settingsController = SettingsController() }
+        settingsController?.present(images: true)
     }
     @objc private func openHistoryEntry(_ notification: Notification) {
         guard let entry = notification.object as? HistoryEntry else { return }

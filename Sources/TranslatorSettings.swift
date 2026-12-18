@@ -120,8 +120,9 @@ struct HistoryEntry: Identifiable, Codable, Equatable {
             tabs.tabViewItems[index].label = title
         }
     }
-    func present(models: Bool = false, updates: Bool = false) {
+    func present(models: Bool = false, images: Bool = false, updates: Bool = false) {
         if models { tabs.selectedTabViewItemIndex = 1 }
+        else if images { tabs.selectedTabViewItemIndex = 2 }
         else if updates { tabs.selectedTabViewItemIndex = 0 }
         window?.toolbar?.displayMode = .iconAndLabel
         showWindow(nil); NSApp.activate(ignoringOtherApps: true)
@@ -277,7 +278,8 @@ struct ModelsSettings: View {
     @State private var provider = ModelProvider.openai
     @State private var profile = APIProfile.load(.openai)
     @State private var key = ""
-    @State private var keySaved = false
+    @State private var keyStatus: APIKeyStatus = .missing
+    @State private var hasInitializedProvider = false
     @State private var status = ""
     @State private var testing = false
     @State private var localModelsExpanded = true
@@ -363,16 +365,11 @@ struct ModelsSettings: View {
                     TextField(L10n.text("Base URL", zh: "服务地址"), text: $profile.baseURL, prompt: Text("https://example.com/v1"))
                 } else { LabeledContent(L10n.text("Base URL", zh: "服务地址"), value: profile.baseURL) }
                 TextField(L10n.text("Model ID", zh: "模型 ID"), text: $profile.model, prompt: Text(L10n.text("Enter the model ID from your provider", zh: "填写服务商的模型 ID")))
-                SecureField("API key", text: $key, prompt: Text(keySaved
-                    ? L10n.text("Saved in Keychain · Leave blank to keep", zh: "已存于钥匙串 · 留空保持不变")
-                    : L10n.text("Enter your API key", zh: "输入你的 API Key")))
+                SecureField("API key", text: $key, prompt: Text(keyPrompt))
                 HStack(spacing: 6) {
-                    Label(keySaved
-                          ? L10n.text("API key saved in Keychain", zh: "已保存 API Key（钥匙串）")
-                          : L10n.text("No saved key for this address", zh: "当前地址未保存 Key"),
-                          systemImage: keySaved ? "checkmark.seal.fill" : "key")
+                    Label(keyStatusText, systemImage: keyStatusSymbol)
                         .font(.caption)
-                        .foregroundStyle(keySaved ? Color.green : Color.secondary)
+                        .foregroundStyle(keyStatusColor)
                     if hasUnsavedChanges {
                         Spacer()
                         Text(L10n.text("Unsaved changes", zh: "有未保存更改"))
@@ -384,10 +381,10 @@ struct ModelsSettings: View {
                     Button(L10n.text("Remove Saved Key", zh: "删除已保存 Key")) {
                         do {
                             try APIKeyStore.delete(profile.account)
-                            keySaved = false
+                            keyStatus = .missing
                             status = L10n.text("Saved key removed.", zh: "已删除保存的 Key。")
                         } catch { status = error.localizedDescription }
-                    }.disabled(!keySaved)
+                    }.disabled(keyStatus == .missing)
                     Spacer()
                     Button(L10n.text("Save", zh: "保存")) { save() }.disabled(testing)
                     Button(testing ? L10n.text("Testing…", zh: "测试中…") : L10n.text("Test Connection", zh: "测试连接")) { test() }.disabled(testing)
@@ -404,14 +401,24 @@ struct ModelsSettings: View {
             .onAppear {
                 download.refreshInstalled()
                 localModelsExpanded = !download.installed
-                keySaved = APIKeyStore.hasSavedKey(profile.account)
+                if !hasInitializedProvider {
+                    hasInitializedProvider = true
+                    let active = ModelRouter.provider(for: .translation)
+                    let fallback = ModelRouter.provider(for: .conversation)
+                    let preferred = providers.contains(active) ? active : (providers.contains(fallback) ? fallback : .openai)
+                    if preferred != provider {
+                        provider = preferred
+                        profile = APIProfile.load(preferred)
+                    }
+                }
+                keyStatus = APIKeyStore.status(profile.account)
             }
             .onChange(of: provider) { _, selected in
                 profile = APIProfile.load(selected); key = ""; status = ""
-                keySaved = APIKeyStore.hasSavedKey(profile.account)
+                keyStatus = APIKeyStore.status(profile.account)
             }
             .onChange(of: profile.baseURL) { _, _ in
-                keySaved = APIKeyStore.hasSavedKey(profile.account)
+                keyStatus = APIKeyStore.status(profile.account)
             }
             .onChange(of: translation) { _, _ in LocalModel.shared.refreshPrewarming() }
     }
@@ -426,6 +433,35 @@ struct ModelsSettings: View {
         }
     }
 
+    private var keyPrompt: String {
+        switch keyStatus {
+        case .saved: return L10n.text("Saved in Keychain · Leave blank to keep", zh: "已存于钥匙串 · 留空保持不变")
+        case .legacyNeedsReentry: return L10n.text("Re-enter API key once after upgrade", zh: "升级后请重新粘贴 API Key（仅需一次）")
+        case .missing: return L10n.text("Enter your API key", zh: "输入你的 API Key")
+        }
+    }
+    private var keyStatusText: String {
+        switch keyStatus {
+        case .saved: return L10n.text("API key saved in Keychain", zh: "已保存 API Key（钥匙串）")
+        case .legacyNeedsReentry: return L10n.text("Saved by an earlier version — re-enter and save once to avoid prompts", zh: "检测到旧版 Key，请重新粘贴并保存一次（升级签名版后仅需一次）")
+        case .missing: return L10n.text("No saved key for this address", zh: "当前地址未保存 Key")
+        }
+    }
+    private var keyStatusSymbol: String {
+        switch keyStatus {
+        case .saved: return "checkmark.seal.fill"
+        case .legacyNeedsReentry: return "exclamationmark.triangle.fill"
+        case .missing: return "key"
+        }
+    }
+    private var keyStatusColor: Color {
+        switch keyStatus {
+        case .saved: return .green
+        case .legacyNeedsReentry: return .orange
+        case .missing: return .secondary
+        }
+    }
+
     @discardableResult private func save() -> Bool {
         do {
             _ = try profile.endpoint()
@@ -433,12 +469,22 @@ struct ModelsSettings: View {
                 throw ModelError.message(L10n.text("Enter a model ID.", zh: "请输入模型 ID。"))
             }
             if !key.isEmpty {
-                try APIKeyStore.save(key.trimmingCharacters(in: .whitespacesAndNewlines), account: profile.account)
+                let entered = key.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !entered.isEmpty else {
+                    throw ModelError.message(L10n.text("Enter a valid API key, or leave the field empty to keep the saved key.",
+                                                       zh: "请输入有效的 API Key，或留空以保留已保存的 Key。"))
+                }
+                try APIKeyStore.save(entered, account: profile.account)
                 key = ""
-                keySaved = true
+                keyStatus = .saved
+            } else {
+                keyStatus = APIKeyStore.status(profile.account)
             }
             profile.save()
-            status = L10n.text("Saved. Select this provider above to use it.", zh: "已保存。可在上方用途中选择此服务商。")
+            status = keyStatus == .legacyNeedsReentry
+                ? L10n.text("Settings saved. Re-enter and save your API key once to finish upgrading.",
+                            zh: "配置已保存。请重新粘贴并保存一次 API Key 以完成升级。")
+                : L10n.text("Saved. Select this provider above to use it.", zh: "已保存。可在上方用途中选择此服务商。")
             return true
         } catch { status = error.localizedDescription; return false }
     }

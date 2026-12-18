@@ -859,10 +859,17 @@ struct TranslationPanelView: View {
 
     @ViewBuilder private var result: some View {
         if let failure = session.failure {
+            let isImageFailure = session.source.isEmpty
             VStack(alignment: .leading, spacing: 12) {
-                Text(failure).font(.system(size: 14)).tracking(-0.56).foregroundStyle(.white.opacity(0.5))
-                if !session.source.isEmpty {
-                    Button(L10n.text("Try Again", zh: "重试")) { session.start() }.buttonStyle(.plain).font(.system(size: 13, weight: .medium))
+                Text(failure).font(.system(size: 14)).tracking(-0.56).foregroundStyle(.white.opacity(0.75))
+                HStack(spacing: 8) {
+                    if !session.source.isEmpty {
+                        Button(L10n.text("Try Again", zh: "重试")) { session.start() }.buttonStyle(.plain).font(.system(size: 13, weight: .medium))
+                            .padding(.horizontal, 12).frame(height: 28).modifier(GlassSurface(shape: Capsule(), interactive: true))
+                    }
+                    Button(isImageFailure ? L10n.text("Image Settings…", zh: "图片设置…") : L10n.text("Model Settings…", zh: "模型设置…")) {
+                        NotificationCenter.default.post(name: .init(isImageFailure ? "NousShowImages" : "NousShowModels"), object: nil)
+                    }.buttonStyle(.plain).font(.system(size: 13, weight: .medium))
                         .padding(.horizontal, 12).frame(height: 28).modifier(GlassSurface(shape: Capsule(), interactive: true))
                 }
             }.padding(.horizontal, 12).padding(.vertical, 10)

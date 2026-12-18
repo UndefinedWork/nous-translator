@@ -1,6 +1,7 @@
 import Foundation
 import Security
 import CryptoKit
+import LocalAuthentication
 
 enum ModelProvider: String, CaseIterable, Identifiable {
     case unconfigured, local, openai, deepseek, custom
@@ -108,47 +109,113 @@ struct APIProfile: Equatable {
         return request
     }
 }
+enum APIKeyStatus: Equatable {
+    case missing
+    case saved
+    case legacyNeedsReentry
+}
 enum APIKeyStore {
-    private static func query(_ account: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.nous.translator.api", kSecAttrAccount as String: account]
+    /// Service name for 0.7.1+ signed builds. Kept separate from `legacyService` so upgrading
+    /// from ad-hoc preview builds never calls `kSecReturnData` on an ACL-bound legacy item
+    /// (which triggers macOS SecurityAgent login-keychain password prompts).
+    static let service = "com.nous.translator.api.v2"
+    static let legacyService = "com.nous.translator.api"
+    private static let itemLabel = "Nous Translator API Key"
+
+    private static func query(_ account: String, service: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
     }
-    /// Checks item existence without fetching secret bytes (avoids triggering Keychain read prompts).
-    static func hasSavedKey(_ account: String) -> Bool {
-        var q = query(account)
+    private static func nonInteractiveContext() -> LAContext {
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        return context
+    }
+    private static func exists(_ account: String, service: String) -> Bool {
+        var q = query(account, service: service)
         q[kSecReturnAttributes as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
+        q[kSecUseAuthenticationContext as String] = nonInteractiveContext()
         var value: CFTypeRef?
         return SecItemCopyMatching(q as CFDictionary, &value) == errSecSuccess
     }
-    static func read(_ account: String) throws -> String {
-        var q = query(account); q[kSecReturnData as String] = true
+    static func reentryRequiredError() -> ModelError {
+        ModelError.message(L10n.text(
+            "This signed version won't trigger a macOS keychain password prompt for the key saved by an earlier build. Re-enter and save your API key once in Settings → Models (or Images); future updates won't ask again.",
+            zh: "升级到签名版后，为避免弹出 macOS 钥匙串密码框，应用不会直接读取旧版保存的 API Key。请在「设置 → 模型」（或「图片识别」）重新粘贴并保存一次，后续更新不会再提示。"
+        ))
+    }
+    /// Checks key status using metadata only (never reads secret bytes or pops Keychain prompts).
+    static func status(_ account: String, service: String = service, legacyService: String = legacyService) -> APIKeyStatus {
+        if exists(account, service: service) { return .saved }
+        if exists(account, service: legacyService) { return .legacyNeedsReentry }
+        return .missing
+    }
+    /// Checks whether a readable current-format key entry exists without fetching secret bytes.
+    static func hasSavedKey(_ account: String, service: String = service, legacyService: String = legacyService) -> Bool {
+        status(account, service: service, legacyService: legacyService) == .saved
+    }
+    static func read(_ account: String, service: String = service, legacyService: String = legacyService) throws -> String {
+        var q = query(account, service: service)
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        q[kSecUseAuthenticationContext as String] = nonInteractiveContext()
         var value: CFTypeRef?
         let status = SecItemCopyMatching(q as CFDictionary, &value)
-        if status == errSecItemNotFound { return "" }
-        guard status == errSecSuccess, let data = value as? Data, let key = String(data: data, encoding: .utf8) else {
-            throw ModelError.message(L10n.text("Unable to read the API key from Keychain (\(status)).",
-                                               zh: "无法从钥匙串读取 API Key（错误码 \(status)）。"))
+        if status == errSecSuccess {
+            guard let data = value as? Data, let key = String(data: data, encoding: .utf8) else {
+                throw reentryRequiredError()
+            }
+            return key
         }
-        return key
-    }
-    static func save(_ key: String, account: String) throws {
-        let q = query(account)
-        let data = Data(key.utf8)
-        var status = SecItemUpdate(q as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if status == errSecItemNotFound {
-            var item = q; item[kSecValueData as String] = data; item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-            status = SecItemAdd(item as CFDictionary, nil)
+            if exists(account, service: legacyService) { throw reentryRequiredError() }
+            return ""
         }
+        if status == errSecInteractionNotAllowed || status == errSecAuthFailed
+            || status == errSecUserCanceled || status == errSecDecode {
+            throw reentryRequiredError()
+        }
+        throw ModelError.message(L10n.text("Unable to read the API key from Keychain (\(status)).",
+                                           zh: "无法从钥匙串读取 API Key（错误码 \(status)）。"))
+    }
+    /// Deletes any prior entry before adding so a fresh ACL owned by the current signing identity
+    /// is created (never inheriting a stale ad-hoc ACL via `SecItemUpdate`).
+    static func save(_ key: String, account: String, service: String = service, legacyService: String = legacyService) throws {
+        var removeCurrent = query(account, service: service)
+        removeCurrent[kSecUseAuthenticationContext as String] = nonInteractiveContext()
+        let deleteStatus = SecItemDelete(removeCurrent as CFDictionary)
+        guard deleteStatus == errSecSuccess || deleteStatus == errSecItemNotFound else {
+            throw ModelError.message(L10n.text("Could not replace the API key in Keychain (\(deleteStatus)).",
+                                               zh: "无法更新钥匙串中的 API Key（错误码 \(deleteStatus)）。"))
+        }
+        // Best-effort cleanup of the legacy pre-0.7.1 entry for the same account.
+        var removeLegacy = query(account, service: legacyService)
+        removeLegacy[kSecUseAuthenticationContext as String] = nonInteractiveContext()
+        _ = SecItemDelete(removeLegacy as CFDictionary)
+
+        var item = query(account, service: service)
+        item[kSecValueData as String] = Data(key.utf8)
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        item[kSecAttrLabel as String] = itemLabel
+        item[kSecUseAuthenticationContext as String] = nonInteractiveContext()
+        let status = SecItemAdd(item as CFDictionary, nil)
         guard status == errSecSuccess else {
             throw ModelError.message(L10n.text("Could not save the API key to Keychain (\(status)).",
                                                zh: "无法将 API Key 保存到钥匙串（错误码 \(status)）。"))
         }
     }
-    static func delete(_ account: String) throws {
-        let status = SecItemDelete(query(account) as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw ModelError.message(L10n.text("Could not remove the API key (\(status)).",
-                                               zh: "无法删除 API Key（错误码 \(status)）。"))
+    static func delete(_ account: String, service: String = service, legacyService: String = legacyService) throws {
+        var current = query(account, service: service)
+        current[kSecUseAuthenticationContext as String] = nonInteractiveContext()
+        let status = SecItemDelete(current as CFDictionary)
+        var legacy = query(account, service: legacyService)
+        legacy[kSecUseAuthenticationContext as String] = nonInteractiveContext()
+        let legacyStatus = SecItemDelete(legacy as CFDictionary)
+        guard (status == errSecSuccess || status == errSecItemNotFound)
+                && (legacyStatus == errSecSuccess || legacyStatus == errSecItemNotFound) else {
+            let code = (status == errSecSuccess || status == errSecItemNotFound) ? legacyStatus : status
+            throw ModelError.message(L10n.text("Could not remove the API key (\(code)).",
+                                               zh: "无法删除 API Key（错误码 \(code)）。"))
         }
     }
 }
