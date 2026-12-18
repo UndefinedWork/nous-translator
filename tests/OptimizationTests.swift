@@ -92,11 +92,14 @@ import Security
         MessageTextCache.cache.removeAllObjects()
         let streamingText = "streaming-unique-\(UUID().uuidString)"
         _ = MessageTextCache.blocks(streamingText, markdown: false, useCache: false)
-        precondition(MessageTextCache.cache.object(forKey: ("plain:" + streamingText) as NSString) == nil,
+        precondition(MessageTextCache.cache.object(forKey: ("plain:p0:" + streamingText) as NSString) == nil,
                      "Streaming text must bypass NSCache")
         _ = MessageTextCache.blocks(streamingText, markdown: false, useCache: true)
-        precondition(MessageTextCache.cache.object(forKey: ("plain:" + streamingText) as NSString) != nil,
+        precondition(MessageTextCache.cache.object(forKey: ("plain:p0:" + streamingText) as NSString) != nil,
                      "Completed text should be cached")
+        let compactBlocks = MessageTextCache.blocks("First.\n\nSecond.", markdown: false, useCache: true, compactParagraphBreaks: true)
+        precondition(compactBlocks.count == 1 && String(compactBlocks[0].characters) == "First.\n\nSecond.",
+                     "Compact paragraph breaks must preserve exact newline characters for copying")
 
         // 7. Diagnostic error extraction & secret redaction
         let jsonErr = Data(#"{"error":{"message":"Invalid model id with Bearer secret123 and sk-abcdefghijklmno"}}"#.utf8)
@@ -276,6 +279,23 @@ import Security
         try APIKeyStore.delete(testAccount, service: testV2, legacyService: testV1)
         precondition(APIKeyStore.status(testAccount, service: testV2, legacyService: testV1) == .missing)
 
-        print("PASS: localization, structured/fixed prompts, short-ASCII detection, panel compact sizing, task cancellation & attachment cleanup, clipboard budget & transient markers, streaming cache bypass, error detail redaction, global hotkeys, history search/metadata/delete, download mirrors, dynamic local port, decoupled conversation params, verified orphan cleanup and APIKeyStore v2 isolation")
+        // 14. HoverTrackingView uses a single activeAlways/inVisibleRect tracking area and never steals hit-testing
+        let tracker = HoverTrackingView(frame: NSRect(x: 0, y: 0, width: 320, height: 80))
+        var hoverEvents: [Bool] = []
+        tracker.onChange = { hoverEvents.append($0) }
+        precondition(tracker.hitTest(NSPoint(x: 160, y: 40)) == nil, "HoverTrackingView must not intercept clicks or text selection")
+        tracker.updateTrackingAreas()
+        tracker.updateTrackingAreas()
+        precondition(tracker.trackingAreas.count == 1, "Repeated updateTrackingAreas calls must replace, not accumulate tracking areas")
+        let areaOptions = tracker.trackingAreas[0].options
+        precondition(areaOptions.contains(.mouseEnteredAndExited) && areaOptions.contains(.activeAlways) && areaOptions.contains(.inVisibleRect))
+        let dummyEvent = NSEvent()
+        tracker.mouseEntered(with: dummyEvent)
+        tracker.mouseEntered(with: dummyEvent)
+        tracker.mouseExited(with: dummyEvent)
+        tracker.mouseExited(with: dummyEvent)
+        precondition(hoverEvents == [true, false], "HoverTrackingView must emit deduplicated enter/exit transitions, got \(hoverEvents)")
+
+        print("PASS: localization, structured/fixed prompts, short-ASCII detection, panel compact sizing, task cancellation & attachment cleanup, clipboard budget & transient markers, streaming cache bypass, error detail redaction, global hotkeys, history search/metadata/delete, download mirrors, dynamic local port, decoupled conversation params, verified orphan cleanup, APIKeyStore v2 isolation and hover tracking view")
     }
 }

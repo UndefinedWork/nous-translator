@@ -114,6 +114,42 @@ import Foundation
         precondition(TranslationTarget.cleanOutput("<tex") == "", "A partial opening tag never shows while streaming")
         precondition(TranslationTarget.cleanOutput("<text app=\"Zoom\">Hello</te") == "Hello", "A partial closing tag is held back")
         precondition(TranslationTarget.cleanOutput("Use a < b", final: true) == "Use a < b", "Ordinary text is untouched")
-        print("PASS: configurable language pairs, CJK/mixed/Latin detection, unknown/third-language fallback, fixed directions, persistence/migration, prompts, selection layout and follow-up context")
+        precondition(TranslationTarget.cleanOutput("Use a < b", final: true) == "Use a < b", "Ordinary text is untouched")
+
+        // Paragraph normalization, preparation, local segmentation, and readable output formatting
+        precondition(TranslationTextFormatting.normalizeSource("A\r\n\r\n\r\nB\u{2029}C  \rD") == "A\n\nB\nC\nD")
+        precondition(TranslationTextFormatting.prepareForTranslation("First paragraph.\nSecond paragraph.") == "First paragraph.\n\nSecond paragraph.",
+                     "Single-newline prose paragraphs should be promoted to blank-line breaks")
+        precondition(TranslationTextFormatting.prepareForTranslation("- First item.\n- Second item.\n- Third item.") == "- First item.\n- Second item.\n- Third item.",
+                     "Bullet lists must remain tightly grouped")
+        precondition(TranslationTextFormatting.prepareForTranslation("1. One.\n2. Two.") == "1. One.\n2. Two.",
+                     "Numbered lists must remain tightly grouped")
+        let wrapped = "This is a relatively long line from a PDF document\nthat wraps directly into the next line."
+        precondition(TranslationTextFormatting.prepareForTranslation(wrapped) == "This is a relatively long line from a PDF document that wraps directly into the next line.",
+                     "Hard-wrapped mid-sentence lines should be smoothly joined")
+        let codeBlock = "Intro sentence.\n```swift\nlet a = 1.\nlet b = 2.\n```\nOutro sentence."
+        let preparedCode = TranslationTextFormatting.prepareForTranslation(codeBlock)
+        precondition(preparedCode.contains("```swift\nlet a = 1.\nlet b = 2.\n```"), "Fenced code blocks must stay intact")
+        let segs = TranslationTextFormatting.localSegments(for: "Para 1.\n\nPara 2.\n\n- A\n- B")
+        precondition(segs.count == 4 && segs[0].separatorAfter == "\n\n" && segs[1].separatorAfter == "\n\n" && segs[2].separatorAfter == "\n")
+        let codeSegs = TranslationTextFormatting.localSegments(for: preparedCode)
+        precondition(codeSegs.contains(where: { $0.isCodeBlock && $0.text.contains("let a = 1.") }))
+        precondition(TranslationTextFormatting.formatOutput("第一段内容。\n第二段内容。") == "第一段内容。\n\n第二段内容。")
+        precondition(TranslationTextFormatting.formatOutput("这是一句很短的译文。第二句也很短。") == "这是一句很短的译文。第二句也很短。",
+                     "Short text must not be artificially split")
+        let longCJK = "在这次版本更新中，我们重点优化了多段文字划词与剪贴板翻译的排版体验，让长文更容易扫读。此前当浏览器选区只返回单个换行符，或者本地模型把多段内容合并输出时，译文会挤成一大块。现在系统会先规范化不同来源的换行符，并把清晰的段落边界提升为空行分隔。对于本机轻量翻译模型，应用还会按段落分段流式翻译，从根源避免丢掉空行。同时如果遇到没有任何换行的超长连续文本，也会在完整句子之间自动切成更易阅读的短段。"
+        let formattedCJK = TranslationTextFormatting.formatOutput(longCJK)
+        precondition(formattedCJK.contains("\n\n"), "Long unbroken CJK translation should be split into readable paragraphs")
+        precondition(formattedCJK.replacingOccurrences(of: "\n\n", with: "") == longCJK, "Splitting CJK paragraphs must be lossless")
+        let quotedSpan = "“第一句话很长很长，用来说明当时项目启动时的背景和遇到的困难。第二句话继续描述团队如何在紧迫的时间里协作攻关，并逐步缩小了问题范围。第三句话提到他们反复测试了各种边界条件，最终验证了方案的可靠性。第四句话总结了这次经历带给所有成员的长期价值和启发。”"
+        let longQuotedCJK = "他回忆说：" + quotedSpan + "随后会议进入下一项议程。"
+        precondition(TranslationTextFormatting.formatOutput(longQuotedCJK).contains(quotedSpan),
+                     "Must not break paragraphs inside a quotation")
+        let longEN = "First sentence introduces the overall background of the migration and why signing identity consistency matters. Second sentence explains how macOS evaluates designated requirements when an application bundle is replaced in place. Third sentence details the regression that occurred when standard output and standard error were merged before parsing. Fourth sentence confirms the fix extracts only the designated requirement line so future updates remain seamless."
+        let formattedEN = TranslationTextFormatting.formatOutput(longEN)
+        precondition(formattedEN.contains("\n\n"), "Long unbroken English translation should be split into readable paragraphs")
+        precondition(formattedEN.replacingOccurrences(of: "\n\n", with: " ") == longEN, "Splitting English paragraphs must be lossless")
+
+        print("PASS: configurable language pairs, CJK/mixed/Latin detection, unknown/third-language fallback, fixed directions, persistence/migration, prompts, paragraph formatting, selection layout and follow-up context")
     }
 }

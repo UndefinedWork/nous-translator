@@ -286,6 +286,14 @@ srv.serve_forever()
         }
         precondition(msg.contains("SHA-256"), "Error should clearly report SHA-256 mismatch: \(msg)")
 
-        print("PASS: SemVer precedence, GitHub host/HTTPS guard, SHA256SUMS & OS checks, in-place path guards, badge icon, shell syntax, real atomic swap & bad-signature rollback, ETag 304, prerelease channel filter, skip persistence, and SHA-256 tamper rejection")
+        // 8. Designated requirement parsing ignores adjacent stderr lines when stdout/stderr share a pipe
+        let reqTrailingStderr = "designated => identifier \"com.nous.translator\" and certificate leaf[subject.OU] = WA54H9R57N\nExecutable=/Applications/Nous Translator.app/Contents/MacOS/NousTranslator\n"
+        precondition(AppUpdater.parseDesignatedRequirement(from: reqTrailingStderr) == "identifier \"com.nous.translator\" and certificate leaf[subject.OU] = WA54H9R57N")
+        let reqLeadingStderr = "Executable=/Applications/Nous Translator.app/Contents/MacOS/NousTranslator\ndesignated => identifier \"com.nous.translator\"\n"
+        precondition(AppUpdater.parseDesignatedRequirement(from: reqLeadingStderr) == "identifier \"com.nous.translator\"")
+        precondition(AppUpdater.parseDesignatedRequirement(from: "Executable=/tmp/foo\n") == nil)
+        precondition(AppUpdater.parseDesignatedRequirement(from: "designated =>   \nExecutable=/tmp/foo\n") == nil)
+
+        print("PASS: SemVer precedence, GitHub host/HTTPS guard, SHA256SUMS & OS checks, in-place path guards, badge icon, shell syntax, real atomic swap & bad-signature rollback, ETag 304, prerelease channel filter, skip persistence, SHA-256 tamper rejection, and designated requirement parsing")
     }
 }

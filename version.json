@@ -1,7 +1,7 @@
 {
-  "version": "0.7.1",
-  "build": 14,
-  "release": "0.7.1",
+  "version": "0.7.2",
+  "build": 15,
+  "release": "0.7.2",
   "channel": "stable",
   "minimum_macos": "14.0",
   "architecture": "arm64"

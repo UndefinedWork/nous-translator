@@ -514,21 +514,49 @@ struct TranslateButton: View {
         }
         do {
             let provider = ModelRouter.provider(for: .translation)
-            let messages = direction.messages(text: source, structured: provider != .local, app: app)
-            let bytes = try await ModelRouter.stream(messages: messages, purpose: .translation,
-                progress: { [weak self] progress in
-                    guard let self, self.generation == token, !Task.isCancelled else { return }
-                    switch progress {
-                    case .loadingModel: self.preparationMessage = L10n.text("Loading local model…", zh: "正在加载本地模型…")
-                    case .waitingForFirstToken: self.preparationMessage = L10n.text("Waiting for model…", zh: "等待模型响应…")
+            let inputText = TranslationTextFormatting.prepareForTranslation(source)
+            let progressHandler: (LocalModel.Progress) -> Void = { [weak self] progress in
+                guard let self, self.generation == token, !Task.isCancelled else { return }
+                switch progress {
+                case .loadingModel: self.preparationMessage = L10n.text("Loading local model…", zh: "正在加载本地模型…")
+                case .waitingForFirstToken: self.preparationMessage = L10n.text("Waiting for model…", zh: "等待模型响应…")
+                }
+            }
+            let raw: String
+            let localSegments = provider == .local ? TranslationTextFormatting.localSegments(for: inputText) : []
+            if localSegments.count >= 2 && localSegments.count <= 20 {
+                var completed = ""
+                for (index, segment) in localSegments.enumerated() {
+                    try Task.checkCancellation()
+                    if segment.isCodeBlock {
+                        completed += segment.text
+                    } else {
+                        let messages = direction.messages(text: segment.text, structured: false, app: app)
+                        let bytes = try await ModelRouter.stream(messages: messages, purpose: .translation, progress: progressHandler)
+                        let prefix = completed
+                        let partRaw = try await CompletionReader.read(bytes) { value in
+                            guard generation == token else { return }
+                            translation = prefix + TranslationTarget.cleanOutput(value)
+                        }
+                        guard generation == token else { return }
+                        completed += TranslationTarget.cleanOutput(partRaw, final: true)
                     }
-                })
-            let raw = try await CompletionReader.read(bytes) { value in
-                guard generation == token else { return }
-                translation = TranslationTarget.cleanOutput(value)
+                    if index < localSegments.count - 1 {
+                        completed += segment.separatorAfter
+                    }
+                    translation = completed
+                }
+                raw = completed
+            } else {
+                let messages = direction.messages(text: inputText, structured: provider != .local, app: app)
+                let bytes = try await ModelRouter.stream(messages: messages, purpose: .translation, progress: progressHandler)
+                raw = try await CompletionReader.read(bytes) { value in
+                    guard generation == token else { return }
+                    translation = TranslationTarget.cleanOutput(value)
+                }
             }
             guard generation == token else { return }
-            translation = TranslationTarget.cleanOutput(raw, final: true)
+            translation = TranslationTextFormatting.formatOutput(TranslationTarget.cleanOutput(raw, final: true))
             if translation.isEmpty {
                 failure = L10n.text("No translation was returned. Try again.", zh: "未返回译文，请重试。")
             } else {
@@ -718,9 +746,10 @@ struct TranslationPanelView: View {
                             }
                         }
                         .onChange(of: session.translation.count) { _, count in
-                            if count > 280 {
+                            let paragraphBreaks = session.translation.components(separatedBy: "\n\n").count - 1
+                            if count > 220 || paragraphBreaks >= 2 {
                                 onRequestAutoHeight(SelectionTranslationLayout.panelSize.height)
-                            } else if count > 120 {
+                            } else if count > 100 || paragraphBreaks >= 1 {
                                 onRequestAutoHeight(380)
                             }
                         }
@@ -922,11 +951,12 @@ struct TranslationPanelView: View {
                                 canCopy: !message.pending,
                                 markdown: false,
                                 useCache: !message.pending,
-                                speakID: message.pending ? nil : message.id.uuidString
+                                speakID: message.pending ? nil : message.id.uuidString,
+                                contentInsets: EdgeInsets(top: 2, leading: 12, bottom: 8, trailing: 12)
                             )
                             .font(.system(size: 14)).tracking(-0.56)
                             .lineSpacing(TranslationType.spacing(size: 14, lineHeight: 19))
-                            .foregroundStyle(.white).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12)
+                            .foregroundStyle(.white)
                             if message.pending && task.status == "running" {
                                 HStack {
                                     Spacer()
@@ -995,14 +1025,15 @@ private struct TranslationResult: View {
             canCopy: finished,
             markdown: false,
             useCache: finished,
+            compactParagraphBreaks: true,
             speakID: finished ? "translation:" + text.prefix(40) : nil,
             speakLanguage: target,
+            contentInsets: EdgeInsets(top: 10, leading: 12, bottom: 14, trailing: 12),
             onRetranslate: finished ? onRetranslate : nil
         )
         .font(.system(size: 14)).tracking(-0.56)
         .lineSpacing(TranslationType.spacing(size: 14, lineHeight: 19))
-        .foregroundStyle(.white).frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 12).padding(.vertical, 10)
+        .foregroundStyle(.white)
     }
 }
 

@@ -20,10 +20,14 @@ def preserves_accessibility(installed: Path, candidate: Path) -> bool:
     if not (is_developer_id_signed(installed) and is_developer_id_signed(candidate)):
         return False
     req = subprocess.run(['codesign', '-d', '-r-', str(installed)], capture_output=True, text=True)
-    output = req.stdout + req.stderr
-    if req.returncode != 0 or 'designated =>' not in output:
+    if req.returncode != 0:
         return False
-    requirement = output.split('designated =>', 1)[1].strip()
+    requirement = ''
+    for line in (req.stdout + '\n' + req.stderr).splitlines():
+        stripped = line.strip()
+        if stripped.startswith('designated =>'):
+            requirement = stripped.split('designated =>', 1)[1].strip()
+            break
     if not requirement or 'cdhash' in requirement:
         return False
     check = subprocess.run(['codesign', '--verify', '-R=' + requirement, str(candidate)], capture_output=True, text=True)

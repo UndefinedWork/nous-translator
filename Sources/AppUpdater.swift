@@ -882,14 +882,25 @@ private final class UpdaterRedirectGuard: NSObject, URLSessionTaskDelegate, @unc
         return output.contains("Authority=Developer ID Application:")
     }
 
+    /// Extracts only the `designated =>` line from `codesign -d -r-` output, ignoring trailing
+    /// stderr lines such as `Executable=...` when stdout and stderr share a pipe.
+    static func parseDesignatedRequirement(from output: String) -> String? {
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard let range = line.range(of: "designated =>") else { continue }
+            let requirement = String(line[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+            return requirement.isEmpty ? nil : requirement
+        }
+        return nil
+    }
+
     /// Ad-hoc preview builds change cdhash on every release, so macOS Accessibility needs a targeted reset.
     /// Stable Developer ID builds satisfying the existing designated requirement keep permissions intact.
     private static func shouldResetAccessibility(installedApp: URL, candidateApp: URL) async -> Bool {
-        guard await isDeveloperIDSigned(installedApp) else { return true }
+        guard await isDeveloperIDSigned(installedApp), await isDeveloperIDSigned(candidateApp) else { return true }
         guard let reqOutput = try? await runProcessOutput("/usr/bin/codesign", arguments: ["-d", "-r-", installedApp.path]),
-              let range = reqOutput.range(of: "designated =>") else { return true }
-        let requirement = String(reqOutput[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !requirement.isEmpty, !requirement.contains("cdhash") else { return true }
+              let requirement = parseDesignatedRequirement(from: reqOutput),
+              !requirement.contains("cdhash") else { return true }
         do {
             try await runProcess("/usr/bin/codesign", arguments: ["--verify", "-R=\(requirement)", candidateApp.path])
             return false

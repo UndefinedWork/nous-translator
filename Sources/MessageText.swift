@@ -32,20 +32,35 @@ enum MessageTextLayout {
         cache.countLimit = 128
         return cache
     }()
-    static func blocks(_ text: String, markdown: Bool, useCache: Bool = true) -> [AttributedString] {
+    static func blocks(_ text: String, markdown: Bool, useCache: Bool = true, compactParagraphBreaks: Bool = false) -> [AttributedString] {
         if useCache {
-            let key = ((markdown ? "md:" : "plain:") + text) as NSString
+            let key = ((markdown ? "md:" : "plain:") + (compactParagraphBreaks ? "p1:" : "p0:") + text) as NSString
             if let entry = cache.object(forKey: key) { return entry.blocks }
-            let blocks = renderBlocks(text, markdown: markdown)
+            let blocks = renderBlocks(text, markdown: markdown, compactParagraphBreaks: compactParagraphBreaks)
             cache.setObject(Entry(blocks), forKey: key, cost: text.utf16.count * 4)
             return blocks
         }
         // Streaming responses update every 50ms; bypass NSCache to avoid evicting completed messages.
-        return renderBlocks(text, markdown: markdown)
+        return renderBlocks(text, markdown: markdown, compactParagraphBreaks: compactParagraphBreaks)
     }
-    private static func renderBlocks(_ text: String, markdown: Bool) -> [AttributedString] {
+    private static func renderBlocks(_ text: String, markdown: Bool, compactParagraphBreaks: Bool) -> [AttributedString] {
         MessageTextLayout.blocks(text).map { block in
-            markdown ? ((try? AttributedString(markdown: block, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(block)) : AttributedString(block)
+            var rendered = markdown
+                ? ((try? AttributedString(markdown: block, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(block))
+                : AttributedString(block)
+            if compactParagraphBreaks {
+                // Tighten only the blank separator line (the second newline) so paragraph gaps feel crisp
+                // while keeping the entire message in one Text view for cross-paragraph selection.
+                var searchStart = rendered.startIndex
+                while let range = rendered[searchStart...].range(of: "\n\n") {
+                    let secondNewline = rendered.index(afterCharacter: range.lowerBound)
+                    if secondNewline < range.upperBound {
+                        rendered[secondNewline..<range.upperBound].font = .system(size: 8)
+                    }
+                    searchStart = range.upperBound
+                }
+            }
+            return rendered
         }
     }
 }
@@ -55,8 +70,9 @@ struct MessageText: View {
     var markdown = true
     var copyText: String? = nil
     var useCache = true
+    var compactParagraphBreaks = false
     var body: some View {
-        let blocks = MessageTextCache.blocks(text, markdown: markdown, useCache: useCache)
+        let blocks = MessageTextCache.blocks(text, markdown: markdown, useCache: useCache, compactParagraphBreaks: compactParagraphBreaks)
         Group {
             if blocks.count <= 1 {
                 Text(blocks.first ?? AttributedString("")).textSelection(.enabled)
