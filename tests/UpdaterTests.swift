@@ -294,6 +294,189 @@ srv.serve_forever()
         precondition(AppUpdater.parseDesignatedRequirement(from: "Executable=/tmp/foo\n") == nil)
         precondition(AppUpdater.parseDesignatedRequirement(from: "designated =>   \nExecutable=/tmp/foo\n") == nil)
 
-        print("PASS: SemVer precedence, GitHub host/HTTPS guard, SHA256SUMS & OS checks, in-place path guards, badge icon, shell syntax, real atomic swap & bad-signature rollback, ETag 304, prerelease channel filter, skip persistence, SHA-256 tamper rejection, and designated requirement parsing")
+        // 9. Atom feed parsing, HTTP 403/429 error differentiation, and release notes formatting
+        let atomXML = #"""
+        <?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <entry>
+            <id>tag:github.com,2008:Repository/1/v0.8.0-beta.1</id>
+            <updated>2026-12-18T05:00:00Z</updated>
+            <link rel="alternate" type="text/html" href="https://github.com/UndefinedWork/nous-translator/releases/tag/v0.8.0-beta.1"/>
+            <title>Nous Translator 0.8.0-beta.1</title>
+          </entry>
+          <entry>
+            <id>tag:github.com,2008:Repository/1/v0.7.3</id>
+            <updated>2026-12-18T04:00:00Z</updated>
+            <link rel="alternate" type="text/html" href="https://github.com/UndefinedWork/nous-translator/releases/tag/v0.7.3"/>
+            <title>Nous Translator 0.7.3</title>
+          </entry>
+          <entry>
+            <id>tag:evil/v9.9.9</id>
+            <link rel="alternate" type="text/html" href="https://evil.example.com/releases/tag/v9.9.9"/>
+            <title>Untrusted</title>
+          </entry>
+        </feed>
+        """#
+        let parsedAtom = UpdaterRules.parseReleasesAtom(Data(atomXML.utf8))
+        precondition(parsedAtom.map(\.tagName) == ["v0.8.0-beta.1", "v0.7.3"], "Atom parser must extract official tags and drop untrusted hosts: \(parsedAtom)")
+
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        L10n.withOverride(.english) {
+            let rateMsg = UpdaterRules.httpStatusErrorMessage(
+                statusCode: 403,
+                headers: ["X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "\(Int(now.timeIntervalSince1970) + 600)"],
+                now: now
+            )
+            precondition(rateMsg.contains("10 min") && rateMsg.contains("rate-limited"), "Expected wait time in rate limit message: \(rateMsg)")
+            let proxyMsg = UpdaterRules.httpStatusErrorMessage(statusCode: 403, headers: [:], now: now)
+            precondition(proxyMsg.contains("HTTP 403") && !proxyMsg.contains("rate-limited"), "Non-rate-limit 403 must not be mislabeled: \(proxyMsg)")
+            let retryAfterMsg = UpdaterRules.httpStatusErrorMessage(statusCode: 429, headers: ["Retry-After": "120"], now: now)
+            precondition(retryAfterMsg.contains("2 min"), "Retry-After header should be honored: \(retryAfterMsg)")
+        }
+        let cleanedNotes = SoftwareUpdateSettingsSection.formatReleaseNotes("""
+        # Nous Translator 0.7.3
+        ## Fixes
+        - Top item
+          - Nested item
+        [使用说明](https://example.com)
+        """)
+        precondition(!cleanedNotes.contains("# Nous Translator") && !cleanedNotes.contains("使用说明"))
+        precondition(cleanedNotes.contains("**Fixes**") && cleanedNotes.contains("• Top item") && cleanedNotes.contains("  ◦ Nested item"))
+
+        // 10. Rate-limit-free static endpoints (manifest + atom), persisted ETag across restart, and fallback
+        let staticServer = Process(), staticPipe = Pipe()
+        let apiCallsFile = folder.appendingPathComponent("api-calls.txt")
+        let failManifestFile = folder.appendingPathComponent("fail-manifest.flag")
+        staticServer.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        staticServer.arguments = ["-u", "-c", #"""
+import json, pathlib, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+api_calls = pathlib.Path(sys.argv[1])
+fail_flag = pathlib.Path(sys.argv[2])
+api_calls.write_text('0')
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_GET(self):
+        base = f'http://127.0.0.1:{self.server.server_port}'
+        if self.path == '/api/releases':
+            api_calls.write_text(str(int(api_calls.read_text()) + 1))
+            self.send_response(403)
+            self.send_header('X-RateLimit-Remaining', '0')
+            self.end_headers()
+            return
+        if self.path == '/latest/release.json':
+            if fail_flag.exists():
+                self.send_error(503)
+                return
+            if self.headers.get('If-None-Match') == '"manifest-073"':
+                self.send_response(304); self.end_headers(); return
+            body = json.dumps({
+                "release": "0.7.3", "channel": "stable", "architecture": "arm64", "minimum_macos": "14.0",
+                "assets": {
+                    "Nous-Translator-0.7.3-macOS-arm64.zip": "a"*64,
+                    "Nous-Translator-0.7.3-macOS-arm64.dmg": "b"*64
+                }
+            }).encode()
+            self.send_response(200); self.send_header('ETag', '"manifest-073"')
+            self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+        elif self.path == '/releases.atom':
+            body = f'''<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v0.8.0-beta.1</id>
+    <link rel="alternate" type="text/html" href="{base}/releases/tag/v0.8.0-beta.1"/>
+    <title>Nous Translator 0.8.0-beta.1</title>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v0.7.3</id>
+    <link rel="alternate" type="text/html" href="{base}/releases/tag/v0.7.3"/>
+    <title>Nous Translator 0.7.3</title>
+  </entry>
+</feed>'''.encode()
+            self.send_response(200); self.send_header('ETag', 'W/"atom-1"')
+            self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+        elif self.path == '/download/v0.7.3/release.json':
+            body = json.dumps({
+                "release": "0.7.3", "channel": "stable", "architecture": "arm64", "minimum_macos": "14.0",
+                "assets": {"Nous-Translator-0.7.3-macOS-arm64.zip": "a"*64}
+            }).encode()
+            self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+        elif self.path == '/download/v0.8.0-beta.1/release.json':
+            body = json.dumps({
+                "release": "0.8.0-beta.1", "channel": "preview", "architecture": "arm64", "minimum_macos": "14.0",
+                "assets": {"Nous-Translator-0.8.0-beta.1-macOS-arm64.zip": "c"*64}
+            }).encode()
+            self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+        elif self.path.startswith('/notes/'):
+            body = b'# Title\n\n- Zero rate limit\n'
+            self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+        else:
+            self.send_error(404)
+
+srv = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+print(srv.server_port, flush=True)
+srv.serve_forever()
+"""#, apiCallsFile.path, failManifestFile.path]
+        staticServer.standardOutput = staticPipe
+        staticServer.standardError = FileHandle.nullDevice
+        try staticServer.run()
+        defer { staticServer.terminate(); staticServer.waitUntilExit() }
+        let sPort = String(data: staticPipe.fileHandleForReading.availableData, encoding: .utf8)!.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sBase = "http://127.0.0.1:\(sPort)"
+        let staticSuite = "nous-updater-static-" + UUID().uuidString
+        let staticDefaults = UserDefaults(suiteName: staticSuite)!
+        defer { staticDefaults.removePersistentDomain(forName: staticSuite) }
+
+        func makeStaticUpdater(version: String) -> AppUpdater {
+            AppUpdater(
+                defaults: staticDefaults,
+                currentVersionString: version,
+                currentChannel: "stable",
+                releasesAPIURL: URL(string: "\(sBase)/api/releases")!,
+                latestManifestURL: URL(string: "\(sBase)/latest/release.json")!,
+                releasesFeedURL: URL(string: "\(sBase)/releases.atom")!,
+                downloadBaseURL: URL(string: "\(sBase)/download")!,
+                releasesPageBaseURL: URL(string: "\(sBase)/releases")!,
+                notesBaseURL: URL(string: "\(sBase)/notes")!,
+                allowLoopback: true
+            )
+        }
+        func apiCalls() -> String { (try? String(contentsOf: apiCallsFile, encoding: .utf8)) ?? "?" }
+        let u1 = makeStaticUpdater(version: "0.7.2")
+        await u1.checkForUpdates(userInitiated: true)
+        precondition(u1.availableUpdate?.version == ReleaseVersion("0.7.3"))
+        precondition(u1.availableUpdate?.dmgURL?.lastPathComponent == "Nous-Translator-0.7.3-macOS-arm64.dmg")
+        precondition(u1.availableUpdate?.notes.contains("Zero rate limit") == true)
+        precondition(apiCalls() == "0", "Stable check must never call api.github.com when release.json succeeds")
+
+        // Simulated restart: new AppUpdater reads persisted ETag & cached update, hits 304 on manual check.
+        let u2 = makeStaticUpdater(version: "0.7.2")
+        await u2.checkForUpdates(userInitiated: true)
+        precondition(u2.availableUpdate?.version == ReleaseVersion("0.7.3"))
+        precondition(apiCalls() == "0")
+
+        // Simulated upgrade to 0.7.3 clears stale cached update and reports upToDate.
+        let u3 = makeStaticUpdater(version: "0.7.3")
+        await u3.checkForUpdates(userInitiated: true)
+        precondition(u3.state == .upToDate && u3.availableUpdate == nil)
+
+        // Enabling preview channel checks releases.atom and finds 0.8.0-beta.1 with 0 API calls.
+        u3.includePrereleases = true
+        await u3.checkForUpdates(userInitiated: true)
+        precondition(u3.availableUpdate?.version == ReleaseVersion("0.8.0-beta.1"))
+        precondition(apiCalls() == "0")
+
+        // Primary manifest 503 automatically falls back to releases.atom without hitting rate-limited API.
+        try Data("1".utf8).write(to: failManifestFile)
+        u3.includePrereleases = false
+        let u4 = makeStaticUpdater(version: "0.7.2")
+        u4.includePrereleases = false
+        await u4.checkForUpdates(userInitiated: true)
+        precondition(u4.availableUpdate?.version == ReleaseVersion("0.7.3"), "Must fall back to releases.atom when latest/release.json returns 503")
+        precondition(apiCalls() == "0")
+
+        print("PASS: SemVer precedence, GitHub host/HTTPS guard, SHA256SUMS & OS checks, in-place path guards, badge icon, shell syntax, real atomic swap & bad-signature rollback, ETag 304, prerelease channel filter, skip persistence, SHA-256 tamper rejection, designated requirement parsing, static manifest/atom endpoints, persisted ETag, fallback, and HTTP 403/429 messaging")
     }
 }

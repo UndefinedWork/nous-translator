@@ -49,6 +49,6 @@
 
 首次模型下载会访问 Hugging Face 及其下载基础设施（或用户选择的镜像地址）。下载方会像其他网络请求一样接收连接所需的信息，例如 IP 地址和请求文件路径；应用不把翻译或对话内容附在模型下载请求中。
 
-应用内检查更新会向 GitHub Releases API（`api.github.com/repos/UndefinedWork/nous-translator/releases`）发起仅含版本号与 ETag 的只读请求，不包含任何用户翻译内容或设备识别符；可在 **Settings → General** 关闭自动检查更新。一键更新仅从官方 GitHub HTTPS 地址下载发布包，安装前核验 `SHA256SUMS.txt` / `release.json` 与代码签名，不清除模型、历史、偏好或钥匙串条目。手动打开项目或 Release 链接时，也适用对应网站的隐私规则。
+应用内检查更新优先读取 GitHub 公开静态发布文件（稳定版读取 `github.com/UndefinedWork/nous-translator/releases/latest/download/release.json`，开启预览版时读取 `releases.atom`，更新说明读取 `raw.githubusercontent.com` 上对应标签的 `docs/releases/<version>.md`），并使用持久化 `ETag` 减少重复流量与避免触发 `api.github.com` 共享 IP 限流；仅当静态入口均不可用时才回退到只读 GitHub Releases API。上述请求不包含任何用户翻译内容、Token 或设备识别符；可在 **Settings → General** 关闭自动检查更新。一键更新仅从官方 GitHub HTTPS 地址下载发布包，安装前核验 `SHA256SUMS.txt` / `release.json` 与代码签名，不清除模型、历史、偏好或钥匙串条目。手动打开项目或 Release 链接时，也适用对应网站的隐私规则。
 
 提交问题反馈时，请先检查附件、截图和日志，移除不希望公开的文字、路径或账户信息。公开的 GitHub Issue 不适合存放 API Key 或私人文档。

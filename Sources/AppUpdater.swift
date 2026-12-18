@@ -4,7 +4,7 @@ import Foundation
 import SwiftUI
 
 /// SemVer representation supporting preview tags such as `0.6.0-beta.3`.
-struct ReleaseVersion: Comparable, Equatable, Hashable, CustomStringConvertible {
+struct ReleaseVersion: Comparable, Equatable, Hashable, Codable, CustomStringConvertible {
     enum PrereleasePart: Comparable, Equatable, Hashable {
         case numeric(Int)
         case text(String)
@@ -79,6 +79,20 @@ struct ReleaseVersion: Comparable, Equatable, Hashable, CustomStringConvertible 
         }
         return lhs.prerelease.count < rhs.prerelease.count
     }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        guard let parsed = ReleaseVersion(raw) else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid version: \(raw)")
+        }
+        self = parsed
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(raw)
+    }
 }
 
 struct GitHubReleasePayload: Decodable {
@@ -124,7 +138,7 @@ struct ReleaseManifestPayload: Decodable {
     }
 }
 
-struct AvailableUpdate: Equatable, Identifiable {
+struct AvailableUpdate: Equatable, Identifiable, Codable {
     var id: String { version.raw }
     let version: ReleaseVersion
     let title: String
@@ -137,12 +151,56 @@ struct AvailableUpdate: Equatable, Identifiable {
     let zipSize: Int64
     let checksumsURL: URL
     let manifestURL: URL?
+    let dmgURL: URL?
+
+    init(
+        version: ReleaseVersion,
+        title: String,
+        notes: String,
+        isPrerelease: Bool,
+        htmlURL: URL,
+        publishedAt: Date?,
+        zipAssetName: String,
+        zipURL: URL,
+        zipSize: Int64,
+        checksumsURL: URL,
+        manifestURL: URL?,
+        dmgURL: URL? = nil
+    ) {
+        self.version = version
+        self.title = title
+        self.notes = notes
+        self.isPrerelease = isPrerelease
+        self.htmlURL = htmlURL
+        self.publishedAt = publishedAt
+        self.zipAssetName = zipAssetName
+        self.zipURL = zipURL
+        self.zipSize = zipSize
+        self.checksumsURL = checksumsURL
+        self.manifestURL = manifestURL
+        self.dmgURL = dmgURL
+    }
+}
+
+struct AtomReleaseEntry: Equatable {
+    let tagName: String
+    let title: String
+    let htmlURL: URL
+    let updatedAt: Date?
 }
 
 enum UpdaterRules {
     static let repository = "UndefinedWork/nous-translator"
+    /// Primary stable endpoint: static release manifest on github.com -> release-assets CDN.
+    /// Does not count against the 60 req/hour unauthenticated `api.github.com` REST rate limit.
+    static let defaultLatestManifestURL = URL(string: "https://github.com/\(repository)/releases/latest/download/release.json")!
+    /// Public Atom feed listing both stable and preview releases (never drafts); also exempt from REST API rate limits.
+    static let defaultReleasesFeedURL = URL(string: "https://github.com/\(repository)/releases.atom")!
+    static let releasesDownloadBaseURL = URL(string: "https://github.com/\(repository)/releases/download")!
+    static let rawNotesBaseURL = URL(string: "https://raw.githubusercontent.com/\(repository)")!
     static let defaultReleasesAPI = URL(string: "https://api.github.com/repos/\(repository)/releases?per_page=20")!
     static let releasesPageURL = URL(string: "https://github.com/\(repository)/releases")!
+    static let latestReleasePageURL = URL(string: "https://github.com/\(repository)/releases/latest")!
     static let maxArchiveBytes: Int64 = 250 * 1024 * 1024
 
     static func isAllowedURL(_ url: URL, allowLoopback: Bool = false) -> Bool {
@@ -217,6 +275,11 @@ enum UpdaterRules {
                 .flatMap { URL(string: $0.browserDownloadURL) }
                 .flatMap { isAllowedURL($0, allowLoopback: allowLoopback) ? $0 : nil }
 
+            let dmgURL: URL? = release.assets
+                .first(where: { $0.name.hasPrefix("Nous-Translator-") && $0.name.hasSuffix("-macOS-\(architecture).dmg") })
+                .flatMap { URL(string: $0.browserDownloadURL) }
+                .flatMap { isAllowedURL($0, allowLoopback: allowLoopback) ? $0 : nil }
+
             let candidate = AvailableUpdate(
                 version: version,
                 title: (release.name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "Nous Translator \(version.raw)",
@@ -228,13 +291,219 @@ enum UpdaterRules {
                 zipURL: zipURL,
                 zipSize: zipAsset.size,
                 checksumsURL: checksumsURL,
-                manifestURL: manifestURL
+                manifestURL: manifestURL,
+                dmgURL: dmgURL
             )
             if best == nil || candidate.version > best!.version {
                 best = candidate
             }
         }
         return best
+    }
+
+    static func makeUpdate(
+        from manifest: ReleaseManifestPayload,
+        title: String? = nil,
+        notes: String = "",
+        publishedAt: Date? = nil,
+        tagName: String? = nil,
+        architecture: String = "arm64",
+        downloadBaseURL: URL = releasesDownloadBaseURL,
+        releasesPageURL: URL = releasesPageURL,
+        allowLoopback: Bool = false
+    ) -> AvailableUpdate? {
+        guard manifest.architecture == architecture,
+              let version = ReleaseVersion(manifest.release) else { return nil }
+        let zipAssetName = "Nous-Translator-\(version.raw)-macOS-\(architecture).zip"
+        let dmgAssetName = "Nous-Translator-\(version.raw)-macOS-\(architecture).dmg"
+        guard manifest.assets[zipAssetName] != nil else { return nil }
+        let tag = tagName ?? "v\(version.raw)"
+        let tagDownloadDir = downloadBaseURL.appendingPathComponent(tag, isDirectory: true)
+        let zipURL = tagDownloadDir.appendingPathComponent(zipAssetName)
+        let checksumsURL = tagDownloadDir.appendingPathComponent("SHA256SUMS.txt")
+        let manifestURL = tagDownloadDir.appendingPathComponent("release.json")
+        let dmgURL = manifest.assets[dmgAssetName] != nil ? tagDownloadDir.appendingPathComponent(dmgAssetName) : nil
+        let htmlURL = releasesPageURL.appendingPathComponent("tag", isDirectory: true).appendingPathComponent(tag)
+        guard isAllowedURL(zipURL, allowLoopback: allowLoopback),
+              isAllowedURL(checksumsURL, allowLoopback: allowLoopback),
+              isAllowedURL(manifestURL, allowLoopback: allowLoopback),
+              isAllowedURL(htmlURL, allowLoopback: allowLoopback) else { return nil }
+        let resolvedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return AvailableUpdate(
+            version: version,
+            title: (resolvedTitle?.isEmpty == false ? resolvedTitle! : "Nous Translator \(version.raw)"),
+            notes: notes.trimmingCharacters(in: .whitespacesAndNewlines),
+            isPrerelease: manifest.channel == "preview" || version.isPrerelease,
+            htmlURL: htmlURL,
+            publishedAt: publishedAt,
+            zipAssetName: zipAssetName,
+            zipURL: zipURL,
+            zipSize: 0,
+            checksumsURL: checksumsURL,
+            manifestURL: manifestURL,
+            dmgURL: dmgURL.flatMap { isAllowedURL($0, allowLoopback: allowLoopback) ? $0 : nil }
+        )
+    }
+
+    static func parseReleasesAtom(_ data: Data, allowLoopback: Bool = false) -> [AtomReleaseEntry] {
+        final class ParserDelegate: NSObject, XMLParserDelegate {
+            let allowLoopback: Bool
+            var entries: [AtomReleaseEntry] = []
+            private var inEntry = false
+            private var currentElement = ""
+            private var buffer = ""
+            private var entryTitle = ""
+            private var entryID = ""
+            private var entryUpdated = ""
+            private var entryLink = ""
+            private let iso = ISO8601DateFormatter()
+            private let isoFractional: ISO8601DateFormatter = {
+                let f = ISO8601DateFormatter()
+                f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                return f
+            }()
+
+            init(allowLoopback: Bool) { self.allowLoopback = allowLoopback }
+
+            func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
+                        qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+                let name = elementName.lowercased()
+                if name == "entry" {
+                    inEntry = true
+                    entryTitle = ""; entryID = ""; entryUpdated = ""; entryLink = ""
+                } else if inEntry, name == "link", let href = attributeDict["href"] {
+                    let rel = (attributeDict["rel"] ?? "alternate").lowercased()
+                    if rel == "alternate" || entryLink.isEmpty {
+                        entryLink = href
+                    }
+                }
+                currentElement = name
+                buffer = ""
+            }
+
+            func parser(_ parser: XMLParser, foundCharacters string: String) {
+                guard inEntry else { return }
+                buffer += string
+            }
+
+            func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+                let name = elementName.lowercased()
+                guard inEntry else { return }
+                let trimmed = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                switch name {
+                case "title": entryTitle = trimmed
+                case "id": entryID = trimmed
+                case "updated": entryUpdated = trimmed
+                case "entry":
+                    inEntry = false
+                    guard let htmlURL = URL(string: entryLink),
+                          UpdaterRules.isAllowedURL(htmlURL, allowLoopback: allowLoopback) else { return }
+                    let tag = extractTag(from: entryLink) ?? extractTag(from: entryID)
+                    guard let tag, !tag.isEmpty else { return }
+                    let date = iso.date(from: entryUpdated) ?? isoFractional.date(from: entryUpdated)
+                    entries.append(AtomReleaseEntry(
+                        tagName: tag,
+                        title: entryTitle.isEmpty ? "Nous Translator \(tag)" : entryTitle,
+                        htmlURL: htmlURL,
+                        updatedAt: date
+                    ))
+                default: break
+                }
+                currentElement = ""
+                buffer = ""
+            }
+
+            private func extractTag(from raw: String) -> String? {
+                if let range = raw.range(of: "/releases/tag/") {
+                    let tail = raw[range.upperBound...].split(whereSeparator: { $0 == "?" || $0 == "#" || $0 == "/" }).first
+                    return tail.flatMap { String($0).removingPercentEncoding }
+                }
+                if let slash = raw.lastIndex(of: "/") {
+                    let tail = raw[raw.index(after: slash)...]
+                    return tail.isEmpty ? nil : String(tail).removingPercentEncoding
+                }
+                return nil
+            }
+        }
+        let delegate = ParserDelegate(allowLoopback: allowLoopback)
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate
+        guard parser.parse() else { return [] }
+        return delegate.entries
+    }
+
+    /// Formats an actionable error message for HTTP 403/429 responses without mislabeling firewall/proxy
+    /// 403 blocks as GitHub rate limits, and surfaces the remaining wait time when `X-RateLimit-Reset` is present.
+    static func httpStatusErrorMessage(statusCode: Int, headers: [AnyHashable: Any], now: Date = Date()) -> String {
+        func header(_ name: String) -> String? {
+            let needle = name.lowercased()
+            for (k, v) in headers {
+                if String(describing: k).lowercased() == needle {
+                    return String(describing: v).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+            return nil
+        }
+        let remaining = header("X-RateLimit-Remaining")
+        let retryAfter = header("Retry-After").flatMap(Double.init)
+        let resetEpoch = header("X-RateLimit-Reset").flatMap(Double.init)
+        let isRateLimited = statusCode == 429 || remaining == "0" || retryAfter != nil
+
+        if isRateLimited {
+            var waitSeconds: Double?
+            if let retryAfter, retryAfter > 0 {
+                waitSeconds = retryAfter
+            } else if let resetEpoch {
+                let delta = resetEpoch - now.timeIntervalSince1970
+                if delta > 0 { waitSeconds = delta }
+            }
+            if let waitSeconds {
+                let minutes = max(1, Int(ceil(waitSeconds / 60)))
+                return L10n.text(
+                    "GitHub temporarily rate-limited update checks from this network IP (common on shared Wi-Fi or VPNs). Try again in about \(minutes) min, switch networks, or download the installer directly below.",
+                    zh: "当前网络出口 IP 的 GitHub 检查更新请求已达临时上限（共享 Wi-Fi 或公共 VPN 节点较常见）。请约 \(minutes) 分钟后再试、切换网络，或直接点击下方按钮下载安装包。"
+                )
+            }
+            return L10n.text(
+                "GitHub temporarily rate-limited update checks from this network IP (common on shared Wi-Fi or VPNs). Try again later, switch networks, or download the installer directly below.",
+                zh: "当前网络出口 IP 的 GitHub 检查更新请求已达临时上限（共享 Wi-Fi 或公共 VPN 节点较常见）。请稍后再试、切换网络，或直接点击下方按钮下载安装包。"
+            )
+        }
+        if statusCode == 403 {
+            return L10n.text(
+                "Access to GitHub was blocked by the server or current network proxy (HTTP 403). Check your network settings or download the installer in your browser.",
+                zh: "访问 GitHub 被服务器或当前网络代理拒绝（HTTP 403）。请检查网络/代理设置，或在浏览器中直接下载安装包。"
+            )
+        }
+        return L10n.text(
+            "Could not check for updates (HTTP \(statusCode)). Please try again later or open GitHub Releases.",
+            zh: "检查更新失败（HTTP \(statusCode)）。请稍后再试或前往 GitHub Releases 页面下载。"
+        )
+    }
+
+    static func friendlyNetworkErrorMessage(_ error: Error) -> String {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet:
+                return L10n.text(
+                    "No internet connection. Reconnect and try again.",
+                    zh: "当前未连接网络，请联网后重试。"
+                )
+            case .timedOut:
+                return L10n.text(
+                    "Timed out while connecting to GitHub. Check your network or proxy, or open GitHub Releases in your browser.",
+                    zh: "连接 GitHub 超时。请检查网络或代理设置，或在浏览器中直接打开 GitHub Releases 下载。"
+                )
+            case .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .networkConnectionLost:
+                return L10n.text(
+                    "Could not reach GitHub. Check your network or proxy settings, or try again shortly.",
+                    zh: "无法连接到 GitHub。请检查网络或代理设置，或稍后重试。"
+                )
+            default:
+                break
+            }
+        }
+        return error.localizedDescription
     }
 
     static func canReplaceInPlace(appURL: URL) -> Result<Void, ModelError> {
@@ -453,6 +722,10 @@ private final class UpdaterRedirectGuard: NSObject, URLSessionTaskDelegate, @unc
     static let includePrereleasesKey = "updates.includePrereleases"
     static let skippedVersionKey = "updates.skippedVersion"
     static let lastCheckedKey = "updates.lastChecked"
+    static let cachedETagKey = "updates.cachedETag"
+    static let cachedSourceKey = "updates.cachedSource"
+    static let cachedUpdateKey = "updates.cachedUpdate"
+    static let cachedAppVersionKey = "updates.cachedAppVersion"
 
     @Published private(set) var state: State = .idle
     @Published private(set) var lastChecked: Date?
@@ -460,7 +733,13 @@ private final class UpdaterRedirectGuard: NSObject, URLSessionTaskDelegate, @unc
         didSet { defaults.set(autoCheckEnabled, forKey: Self.autoCheckKey); reschedulePeriodicCheck() }
     }
     @Published var includePrereleases: Bool {
-        didSet { defaults.set(includePrereleases, forKey: Self.includePrereleasesKey); cachedETag = nil }
+        didSet {
+            defaults.set(includePrereleases, forKey: Self.includePrereleasesKey)
+            clearCheckCache()
+            if case let .available(u) = state, !includePrereleases && u.isPrerelease {
+                state = .idle
+            }
+        }
     }
 
     /// Invoked whenever a new, non-skipped release is discovered (drives menu badge & floating prompt).
@@ -471,11 +750,17 @@ private final class UpdaterRedirectGuard: NSObject, URLSessionTaskDelegate, @unc
     let currentVersion: ReleaseVersion
     let currentChannel: String
     private let defaults: UserDefaults
-    private let releasesAPIURL: URL
+    private let latestManifestURL: URL?
+    private let releasesFeedURL: URL?
+    private let releasesAPIURL: URL?
+    private let downloadBaseURL: URL
+    private let releasesPageBaseURL: URL
+    private let notesBaseURL: URL?
     private let allowLoopback: Bool
     private let targetAppURLProvider: () -> URL
     private let session: URLSession
     private var cachedETag: String?
+    private var cachedSource: String?
     private var lastObservedUpdate: AvailableUpdate?
     private var notifiedVersions: Set<String> = []
     private var checkTask: Task<Void, Never>?
@@ -503,7 +788,12 @@ private final class UpdaterRedirectGuard: NSObject, URLSessionTaskDelegate, @unc
         defaults: UserDefaults = .standard,
         currentVersionString: String? = nil,
         currentChannel: String? = nil,
-        releasesAPIURL: URL = UpdaterRules.defaultReleasesAPI,
+        releasesAPIURL: URL? = UpdaterRules.defaultReleasesAPI,
+        latestManifestURL: URL? = nil,
+        releasesFeedURL: URL? = nil,
+        downloadBaseURL: URL = UpdaterRules.releasesDownloadBaseURL,
+        releasesPageBaseURL: URL = UpdaterRules.releasesPageURL,
+        notesBaseURL: URL? = UpdaterRules.rawNotesBaseURL,
         allowLoopback: Bool = false,
         targetAppURLProvider: @escaping () -> URL = { Bundle.main.bundleURL }
     ) {
@@ -517,7 +807,17 @@ private final class UpdaterRedirectGuard: NSObject, URLSessionTaskDelegate, @unc
             ?? (Bundle.main.object(forInfoDictionaryKey: "NousReleaseChannel") as? String)
             ?? (self.currentVersion.isPrerelease ? "preview" : "stable")
         self.currentChannel = channel
+
+        // Default production configuration prefers rate-limit-free static GitHub endpoints
+        // and only falls back to api.github.com if both are unreachable. Tests passing only a
+        // custom `releasesAPIURL` retain direct API behavior.
+        let useDefaultStaticEndpoints = releasesAPIURL == UpdaterRules.defaultReleasesAPI && latestManifestURL == nil && releasesFeedURL == nil
+        self.latestManifestURL = useDefaultStaticEndpoints ? UpdaterRules.defaultLatestManifestURL : latestManifestURL
+        self.releasesFeedURL = useDefaultStaticEndpoints ? UpdaterRules.defaultReleasesFeedURL : releasesFeedURL
         self.releasesAPIURL = releasesAPIURL
+        self.downloadBaseURL = downloadBaseURL
+        self.releasesPageBaseURL = releasesPageBaseURL
+        self.notesBaseURL = notesBaseURL
         self.allowLoopback = allowLoopback
         self.targetAppURLProvider = targetAppURLProvider
 
@@ -528,12 +828,51 @@ private final class UpdaterRedirectGuard: NSObject, URLSessionTaskDelegate, @unc
         if let ts = defaults.object(forKey: Self.lastCheckedKey) as? Double {
             self.lastChecked = Date(timeIntervalSince1970: ts)
         }
+        if defaults.string(forKey: Self.cachedAppVersionKey) == self.currentVersion.raw {
+            self.cachedETag = defaults.string(forKey: Self.cachedETagKey)
+            self.cachedSource = defaults.string(forKey: Self.cachedSourceKey)
+            if let data = defaults.data(forKey: Self.cachedUpdateKey),
+               let saved = try? JSONDecoder().decode(AvailableUpdate.self, from: data),
+               saved.version > self.currentVersion,
+               (preDefault || !saved.isPrerelease) {
+                self.lastObservedUpdate = saved
+            }
+        } else {
+            defaults.removeObject(forKey: Self.cachedETagKey)
+            defaults.removeObject(forKey: Self.cachedSourceKey)
+            defaults.removeObject(forKey: Self.cachedUpdateKey)
+            defaults.set(self.currentVersion.raw, forKey: Self.cachedAppVersionKey)
+        }
 
         let config = URLSessionConfiguration.ephemeral
         if allowLoopback { config.connectionProxyDictionary = [:] }
-        config.timeoutIntervalForRequest = 30
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 25
         config.timeoutIntervalForResource = 120
         self.session = URLSession(configuration: config, delegate: UpdaterRedirectGuard(allowLoopback: allowLoopback), delegateQueue: nil)
+    }
+
+    private func clearCheckCache() {
+        cachedETag = nil
+        cachedSource = nil
+        lastObservedUpdate = nil
+        defaults.removeObject(forKey: Self.cachedETagKey)
+        defaults.removeObject(forKey: Self.cachedSourceKey)
+        defaults.removeObject(forKey: Self.cachedUpdateKey)
+    }
+
+    private func persistCheckCache(etag: String?, sourceKey: String, update: AvailableUpdate?) {
+        cachedETag = etag
+        cachedSource = sourceKey
+        defaults.set(currentVersion.raw, forKey: Self.cachedAppVersionKey)
+        defaults.set(sourceKey, forKey: Self.cachedSourceKey)
+        if let etag { defaults.set(etag, forKey: Self.cachedETagKey) }
+        else { defaults.removeObject(forKey: Self.cachedETagKey) }
+        if let update, let encoded = try? JSONEncoder().encode(update) {
+            defaults.set(encoded, forKey: Self.cachedUpdateKey)
+        } else {
+            defaults.removeObject(forKey: Self.cachedUpdateKey)
+        }
     }
 
     func startBackgroundChecks() {
@@ -580,6 +919,38 @@ private final class UpdaterRedirectGuard: NSObject, URLSessionTaskDelegate, @unc
         }
     }
 
+    private enum CheckOutcome {
+        case notModified
+        case resolved(update: AvailableUpdate?, etag: String?)
+    }
+
+    private enum CheckSource {
+        case latestManifest(URL)
+        case releasesFeed(URL)
+        case releasesAPI(URL)
+
+        var cacheKey: String {
+            switch self {
+            case let .latestManifest(u): return "manifest:" + u.absoluteString
+            case let .releasesFeed(u): return "atom:" + u.absoluteString
+            case let .releasesAPI(u): return "api:" + u.absoluteString
+            }
+        }
+    }
+
+    private func orderedCheckSources() -> [CheckSource] {
+        var list: [CheckSource] = []
+        if includePrereleases {
+            if let feed = releasesFeedURL { list.append(.releasesFeed(feed)) }
+            if let manifest = latestManifestURL { list.append(.latestManifest(manifest)) }
+        } else {
+            if let manifest = latestManifestURL { list.append(.latestManifest(manifest)) }
+            if let feed = releasesFeedURL { list.append(.releasesFeed(feed)) }
+        }
+        if let api = releasesAPIURL { list.append(.releasesAPI(api)) }
+        return list
+    }
+
     func checkForUpdates(userInitiated: Bool) async {
         // Don't interrupt an active download or installation.
         switch state {
@@ -593,68 +964,193 @@ private final class UpdaterRedirectGuard: NSObject, URLSessionTaskDelegate, @unc
         }
         let task = Task { [weak self] in
             guard let self else { return }
-            do {
-                var request = URLRequest(url: self.releasesAPIURL)
-                request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-                request.setValue("NousTranslator/\(self.currentVersion.raw)", forHTTPHeaderField: "User-Agent")
-                if !userInitiated, let etag = self.cachedETag {
-                    request.setValue(etag, forHTTPHeaderField: "If-None-Match")
-                }
-                let (data, response) = try await self.session.data(for: request)
-                try Task.checkCancellation()
-                guard let http = response as? HTTPURLResponse else {
-                    throw ModelError.message(L10n.text("Invalid response from GitHub.", zh: "GitHub 返回了无效响应。"))
-                }
-                let now = Date()
-                self.lastChecked = now
-                self.defaults.set(now.timeIntervalSince1970, forKey: Self.lastCheckedKey)
-
-                if http.statusCode == 304 {
-                    if let existing = self.lastObservedUpdate, existing.version > self.currentVersion {
-                        self.applyDiscoveredUpdate(existing, userInitiated: userInitiated)
-                    } else if userInitiated {
-                        self.state = .upToDate
+            let sources = self.orderedCheckSources()
+            var lastError: Error?
+            for source in sources {
+                do {
+                    try Task.checkCancellation()
+                    let key = (self.includePrereleases ? "pre:" : "stable:") + source.cacheKey
+                    let etag = (self.cachedSource == key) ? self.cachedETag : nil
+                    let outcome: CheckOutcome
+                    switch source {
+                    case let .latestManifest(url):
+                        outcome = try await self.checkLatestManifest(url: url, etag: etag)
+                    case let .releasesFeed(url):
+                        outcome = try await self.checkReleasesFeed(url: url, etag: etag)
+                    case let .releasesAPI(url):
+                        outcome = try await self.checkReleasesAPI(url: url, etag: etag)
+                    }
+                    try Task.checkCancellation()
+                    let now = Date()
+                    self.lastChecked = now
+                    self.defaults.set(now.timeIntervalSince1970, forKey: Self.lastCheckedKey)
+                    switch outcome {
+                    case .notModified:
+                        if let existing = self.lastObservedUpdate,
+                           existing.version > self.currentVersion,
+                           (self.includePrereleases || !existing.isPrerelease) {
+                            self.applyDiscoveredUpdate(existing, userInitiated: userInitiated)
+                        } else if userInitiated {
+                            self.state = .upToDate
+                        }
+                    case let .resolved(update, newETag):
+                        self.lastObservedUpdate = update
+                        self.persistCheckCache(etag: newETag, sourceKey: key, update: update)
+                        if let update {
+                            self.applyDiscoveredUpdate(update, userInitiated: userInitiated)
+                        } else {
+                            self.state = userInitiated ? .upToDate : .idle
+                        }
                     }
                     return
+                } catch is CancellationError {
+                    return
+                } catch let error as URLError where error.code == .cancelled {
+                    return
+                } catch {
+                    lastError = error
                 }
-                guard http.statusCode == 200 else {
-                    if http.statusCode == 403 || http.statusCode == 429 {
-                        throw ModelError.message(L10n.text(
-                            "GitHub API rate limit reached. Try again later or check the Releases page.",
-                            zh: "GitHub API 访问频率已达上限，请稍后再试或直接查看 Releases 页面。"
-                        ))
-                    }
-                    throw ModelError.message(L10n.text(
-                        "Could not check for updates (HTTP \(http.statusCode)).",
-                        zh: "检查更新失败（HTTP \(http.statusCode)）。"
-                    ))
-                }
-                if let etag = http.value(forHTTPHeaderField: "ETag") {
-                    self.cachedETag = etag
-                }
-                let releases = try JSONDecoder().decode([GitHubReleasePayload].self, from: data)
-                if let update = UpdaterRules.selectUpdate(
-                    from: releases,
-                    currentVersion: self.currentVersion,
-                    includePrereleases: self.includePrereleases,
-                    allowLoopback: self.allowLoopback
-                ) {
-                    self.lastObservedUpdate = update
-                    self.applyDiscoveredUpdate(update, userInitiated: userInitiated)
-                } else {
-                    self.lastObservedUpdate = nil
-                    self.state = userInitiated ? .upToDate : .idle
-                }
-            } catch is CancellationError {
-            } catch let error as URLError where error.code == .cancelled {
-            } catch {
-                if userInitiated {
-                    self.state = .failed(error.localizedDescription, update: self.lastObservedUpdate)
-                }
+            }
+            if userInitiated {
+                let message = lastError.map(UpdaterRules.friendlyNetworkErrorMessage)
+                    ?? L10n.text("Could not check for updates.", zh: "检查更新失败。")
+                let preserved = self.lastObservedUpdate.flatMap { $0.version > self.currentVersion ? $0 : nil }
+                self.state = .failed(message, update: preserved)
             }
         }
         checkTask = task
         await task.value
+    }
+
+    private func makeCheckRequest(url: URL, accept: String? = nil, etag: String?) -> URLRequest {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.setValue("NousTranslator/\(currentVersion.raw)", forHTTPHeaderField: "User-Agent")
+        if let accept { request.setValue(accept, forHTTPHeaderField: "Accept") }
+        if let etag { request.setValue(etag, forHTTPHeaderField: "If-None-Match") }
+        return request
+    }
+
+    private func checkLatestManifest(url: URL, etag: String?) async throws -> CheckOutcome {
+        let (data, response) = try await session.data(for: makeCheckRequest(url: url, accept: "application/json", etag: etag))
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse else {
+            throw ModelError.message(L10n.text("Invalid response from GitHub.", zh: "GitHub 返回了无效响应。"))
+        }
+        if http.statusCode == 304 { return .notModified }
+        guard http.statusCode == 200 else {
+            throw ModelError.message(UpdaterRules.httpStatusErrorMessage(statusCode: http.statusCode, headers: http.allHeaderFields))
+        }
+        let manifest = try JSONDecoder().decode(ReleaseManifestPayload.self, from: data)
+        let newETag = http.value(forHTTPHeaderField: "ETag")
+        guard let version = ReleaseVersion(manifest.release),
+              manifest.channel != "preview", !version.isPrerelease,
+              version > currentVersion else {
+            return .resolved(update: nil, etag: newETag)
+        }
+        let notes = await fetchReleaseNotes(version: version, tagName: "v\(version.raw)")
+        let update = UpdaterRules.makeUpdate(
+            from: manifest,
+            notes: notes,
+            downloadBaseURL: downloadBaseURL,
+            releasesPageURL: releasesPageBaseURL,
+            allowLoopback: allowLoopback
+        )
+        return .resolved(update: update, etag: newETag)
+    }
+
+    private func checkReleasesFeed(url: URL, etag: String?) async throws -> CheckOutcome {
+        let (data, response) = try await session.data(for: makeCheckRequest(url: url, accept: "application/atom+xml, application/xml", etag: etag))
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse else {
+            throw ModelError.message(L10n.text("Invalid response from GitHub.", zh: "GitHub 返回了无效响应。"))
+        }
+        if http.statusCode == 304 { return .notModified }
+        guard http.statusCode == 200 else {
+            throw ModelError.message(UpdaterRules.httpStatusErrorMessage(statusCode: http.statusCode, headers: http.allHeaderFields))
+        }
+        let newETag = http.value(forHTTPHeaderField: "ETag")
+        let parsed = UpdaterRules.parseReleasesAtom(data, allowLoopback: allowLoopback)
+        guard !parsed.isEmpty else {
+            throw ModelError.message(L10n.text("Could not parse the GitHub release feed.", zh: "无法解析 GitHub 发布列表。"))
+        }
+        let candidates = parsed.compactMap { entry -> (AtomReleaseEntry, ReleaseVersion)? in
+            guard let version = ReleaseVersion(entry.tagName),
+                  version > currentVersion,
+                  (includePrereleases || !version.isPrerelease) else { return nil }
+            return (entry, version)
+        }.sorted { $0.1 > $1.1 }
+
+        var sawTransientManifestFailure = false
+        for (entry, version) in candidates.prefix(5) {
+            try Task.checkCancellation()
+            let manifestURL = downloadBaseURL
+                .appendingPathComponent(entry.tagName, isDirectory: true)
+                .appendingPathComponent("release.json")
+            guard UpdaterRules.isAllowedURL(manifestURL, allowLoopback: allowLoopback) else { continue }
+            guard let (mData, mResp) = try? await fetchData(from: manifestURL),
+                  let mHTTP = mResp as? HTTPURLResponse else {
+                sawTransientManifestFailure = true
+                continue
+            }
+            if mHTTP.statusCode != 200 {
+                if mHTTP.statusCode != 404 { sawTransientManifestFailure = true }
+                continue
+            }
+            guard let manifest = try? JSONDecoder().decode(ReleaseManifestPayload.self, from: mData),
+                  ReleaseVersion(manifest.release) == version else { continue }
+            if !includePrereleases && manifest.channel == "preview" { continue }
+            let notes = await fetchReleaseNotes(version: version, tagName: entry.tagName)
+            if let update = UpdaterRules.makeUpdate(
+                from: manifest,
+                title: entry.title,
+                notes: notes,
+                publishedAt: entry.updatedAt,
+                tagName: entry.tagName,
+                downloadBaseURL: downloadBaseURL,
+                releasesPageURL: releasesPageBaseURL,
+                allowLoopback: allowLoopback
+            ) {
+                return .resolved(update: update, etag: newETag)
+            }
+        }
+        return .resolved(update: nil, etag: sawTransientManifestFailure ? nil : newETag)
+    }
+
+    private func checkReleasesAPI(url: URL, etag: String?) async throws -> CheckOutcome {
+        let (data, response) = try await session.data(for: makeCheckRequest(url: url, accept: "application/vnd.github+json", etag: etag))
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse else {
+            throw ModelError.message(L10n.text("Invalid response from GitHub.", zh: "GitHub 返回了无效响应。"))
+        }
+        if http.statusCode == 304 { return .notModified }
+        guard http.statusCode == 200 else {
+            throw ModelError.message(UpdaterRules.httpStatusErrorMessage(statusCode: http.statusCode, headers: http.allHeaderFields))
+        }
+        let releases = try JSONDecoder().decode([GitHubReleasePayload].self, from: data)
+        let update = UpdaterRules.selectUpdate(
+            from: releases,
+            currentVersion: currentVersion,
+            includePrereleases: includePrereleases,
+            allowLoopback: allowLoopback
+        )
+        return .resolved(update: update, etag: http.value(forHTTPHeaderField: "ETag"))
+    }
+
+    private func fetchReleaseNotes(version: ReleaseVersion, tagName: String) async -> String {
+        guard let notesBaseURL else { return "" }
+        let url = notesBaseURL
+            .appendingPathComponent(tagName, isDirectory: true)
+            .appendingPathComponent("docs", isDirectory: true)
+            .appendingPathComponent("releases", isDirectory: true)
+            .appendingPathComponent("\(version.raw).md")
+        guard UpdaterRules.isAllowedURL(url, allowLoopback: allowLoopback) else { return "" }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        request.setValue("NousTranslator/\(currentVersion.raw)", forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await session.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              data.count <= 256 * 1024,
+              let text = String(data: data, encoding: .utf8) else { return "" }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func applyDiscoveredUpdate(_ update: AvailableUpdate, userInitiated: Bool) {
@@ -713,7 +1209,8 @@ private final class UpdaterRedirectGuard: NSObject, URLSessionTaskDelegate, @unc
                             let ratio = expected > 0 ? min(1, Double(received) / Double(expected)) : nil
                             let got = ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
                             let total = expected > 0 ? " / " + ByteCountFormatter.string(fromByteCount: expected, countStyle: .file) : ""
-                            self.state = .downloading(update, progress: ratio, detail: L10n.text("Downloading ", zh: "正在下载 ") + got + total + "…")
+                            let percent = ratio.map { " (\(Int($0 * 100))%)" } ?? ""
+                            self.state = .downloading(update, progress: ratio, detail: L10n.text("Downloading ", zh: "正在下载 ") + got + total + percent + "…")
                         }
                     }
                 }
@@ -722,7 +1219,10 @@ private final class UpdaterRedirectGuard: NSObject, URLSessionTaskDelegate, @unc
                 try FileManager.default.moveItem(at: tempZip, to: stagedZip)
                 try Task.checkCancellation()
                 guard let http = dlResponse as? HTTPURLResponse, http.statusCode == 200 else {
-                    throw ModelError.message(L10n.text("Download failed from GitHub Releases. Please try again.", zh: "从 GitHub Releases 下载失败，请重试。"))
+                    let code = (dlResponse as? HTTPURLResponse)?.statusCode ?? 0
+                    throw ModelError.message(code > 0
+                        ? L10n.text("Download failed from GitHub Releases (HTTP \(code)). Please try again.", zh: "从 GitHub Releases 下载失败（HTTP \(code)），请重试。")
+                        : L10n.text("Download failed from GitHub Releases. Please try again.", zh: "从 GitHub Releases 下载失败，请重试。"))
                 }
 
                 self.state = .verifying(update, detail: L10n.text("Verifying SHA-256 checksum…", zh: "正在验证 SHA-256 校验和…"))
@@ -783,7 +1283,7 @@ private final class UpdaterRedirectGuard: NSObject, URLSessionTaskDelegate, @unc
             } catch let error as URLError where error.code == .cancelled {
                 self.state = .available(update)
             } catch {
-                self.state = .failed(error.localizedDescription, update: update)
+                self.state = .failed(UpdaterRules.friendlyNetworkErrorMessage(error), update: update)
             }
         }
     }
@@ -829,7 +1329,7 @@ private final class UpdaterRedirectGuard: NSObject, URLSessionTaskDelegate, @unc
     }
 
     private func fetchData(from url: URL) async throws -> (Data, URLResponse) {
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         request.setValue("NousTranslator/\(currentVersion.raw)", forHTTPHeaderField: "User-Agent")
         return try await session.data(for: request)
     }

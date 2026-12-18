@@ -39,6 +39,9 @@ import SwiftUI
                 },
                 onDismiss: { [weak self] in
                     self?.dismiss()
+                },
+                onHoverChange: { [weak self] hovering in
+                    self?.setHovered(hovering)
                 }
             )
             .frame(width: toastSize.width, height: toastSize.height)
@@ -51,10 +54,23 @@ import SwiftUI
             window.animator().alphaValue = 1
         }
         panel = window
+        scheduleAutoHide(seconds: 14)
+    }
 
-        // Auto-hide after 14 seconds; the menu bar dot & menu item remain available.
+    private func setHovered(_ hovering: Bool) {
+        if hovering {
+            autoHideTask?.cancel()
+            autoHideTask = nil
+        } else if panel != nil {
+            scheduleAutoHide(seconds: 5)
+        }
+    }
+
+    private func scheduleAutoHide(seconds: UInt64) {
+        autoHideTask?.cancel()
+        // Auto-hide after inactivity; the menu bar dot & menu item remain available.
         autoHideTask = Task { [weak self] in
-            do { try await Task.sleep(nanoseconds: 14_000_000_000) } catch { return }
+            do { try await Task.sleep(nanoseconds: seconds * 1_000_000_000) } catch { return }
             self?.dismiss()
         }
     }
@@ -71,6 +87,7 @@ private struct UpdateToastView: View {
     let update: AvailableUpdate
     let onOpen: () -> Void
     let onDismiss: () -> Void
+    let onHoverChange: (Bool) -> Void
     private let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
 
     var body: some View {
@@ -114,6 +131,7 @@ private struct UpdateToastView: View {
             }
         }
         .overlay(shape.strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5))
+        .background(HoverAreaTracker { onHoverChange($0) })
         .shadow(color: .black.opacity(0.18), radius: 12, y: 6)
     }
 }
@@ -188,7 +206,7 @@ struct SoftwareUpdateSettingsSection: View {
                 }
 
             case .upToDate:
-                checkRow(statusText: L10n.text("Nous Translator is up to date.", zh: "当前已是最新版本。"))
+                checkRow(statusText: L10n.text("Nous Translator is up to date.", zh: "当前已是最新版本。") + " · " + lastCheckedText)
 
             case let .available(update):
                 updateCard(update: update)
@@ -230,16 +248,27 @@ struct SoftwareUpdateSettingsSection: View {
 
             case let .failed(message, update):
                 VStack(alignment: .leading, spacing: 8) {
-                    Label(L10n.text("Update failed", zh: "更新失败"), systemImage: "exclamationmark.triangle.fill")
+                    Label(update == nil
+                          ? L10n.text("Could not check for updates", zh: "检查更新失败")
+                          : L10n.text("Update failed", zh: "更新失败"),
+                          systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                         .font(.subheadline.weight(.semibold))
                     Text(message)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
-                    HStack {
-                        Button(L10n.text("Open GitHub Releases", zh: "前往 GitHub 下载")) {
-                            NSWorkspace.shared.open(update?.htmlURL ?? UpdaterRules.releasesPageURL)
+                    HStack(spacing: 8) {
+                        Button(update?.dmgURL != nil
+                               ? L10n.text("Download Installer (.dmg)", zh: "直接下载安装包")
+                               : L10n.text("Open GitHub Releases", zh: "前往 GitHub 下载")) {
+                            NSWorkspace.shared.open(update?.dmgURL ?? update?.htmlURL ?? UpdaterRules.latestReleasePageURL)
+                        }
+                        if update?.dmgURL != nil, let htmlURL = update?.htmlURL {
+                            Button(L10n.text("Release Page", zh: "查看页面")) {
+                                NSWorkspace.shared.open(htmlURL)
+                            }
                         }
                         Spacer()
                         if let update {
@@ -249,7 +278,7 @@ struct SoftwareUpdateSettingsSection: View {
                         } else {
                             Button(L10n.text("Check Again", zh: "重新检查")) {
                                 Task { await updater.checkForUpdates(userInitiated: true) }
-                            }
+                            }.buttonStyle(.borderedProminent)
                         }
                     }
                 }.padding(.vertical, 4)
@@ -257,6 +286,9 @@ struct SoftwareUpdateSettingsSection: View {
 
             Toggle(L10n.text("Check for updates automatically", zh: "自动检查 GitHub 更新"), isOn: $updater.autoCheckEnabled)
             Toggle(L10n.text("Include preview releases", zh: "接收预览版（beta）更新"), isOn: $updater.includePrereleases)
+                .onChange(of: updater.includePrereleases) { _, _ in
+                    Task { await updater.checkForUpdates(userInitiated: false) }
+                }
         } header: {
             Text(L10n.text("Software Update", zh: "软件更新"))
         } footer: {
@@ -272,6 +304,7 @@ struct SoftwareUpdateSettingsSection: View {
             return L10n.text("Never checked", zh: "尚未检查更新")
         }
         let formatter = RelativeDateTimeFormatter()
+        formatter.locale = Locale(identifier: L10n.text("en_US", zh: "zh_Hans"))
         formatter.unitsStyle = .short
         return L10n.text("Last checked ", zh: "上次检查：") + formatter.localizedString(for: date, relativeTo: Date())
     }
@@ -313,17 +346,18 @@ struct SoftwareUpdateSettingsSection: View {
                 Spacer()
             }
 
-            if !update.notes.isEmpty {
+            let formattedNotes = Self.formatReleaseNotes(update.notes)
+            if !formattedNotes.isEmpty {
                 DisclosureGroup(L10n.text("Release Notes", zh: "更新说明"), isExpanded: $notesExpanded) {
                     ScrollView {
-                        Text(update.notes)
+                        MessageText(text: formattedNotes, markdown: true, compactParagraphBreaks: true)
                             .font(.caption)
+                            .lineSpacing(2)
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
                             .padding(8)
                     }
-                    .frame(maxHeight: 130)
+                    .frame(maxHeight: 160)
                     .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
                 }
             }
@@ -343,5 +377,39 @@ struct SoftwareUpdateSettingsSection: View {
             }
         }
         .padding(.vertical, 6)
+    }
+
+    /// Converts block-level Markdown markers (headings, bullets, redundant title/footer links)
+    /// into clean inline-Markdown text for `MessageText`.
+    static func formatReleaseNotes(_ raw: String) -> String {
+        let lines = raw.replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+        var out: [String] = []
+        var skippedTitle = false
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if !skippedTitle && trimmed.hasPrefix("# ") {
+                skippedTitle = true
+                continue
+            }
+            if trimmed.hasPrefix("[使用说明](") || trimmed.hasPrefix("[Usage](") {
+                continue
+            }
+            if trimmed.hasPrefix("## ") {
+                out.append("**" + String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces) + "**")
+            } else if trimmed.hasPrefix("### ") {
+                out.append("**" + String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespaces) + "**")
+            } else if line.hasPrefix("    - ") || line.hasPrefix("    * ") || line.hasPrefix("  - ") || line.hasPrefix("  * ") {
+                let indent = line.prefix(while: { $0 == " " || $0 == "\t" }).count
+                let prefix = indent >= 4 ? "    · " : "  ◦ "
+                out.append(prefix + String(trimmed.dropFirst(2)))
+            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                out.append("• " + String(trimmed.dropFirst(2)))
+            } else {
+                out.append(line)
+            }
+        }
+        return out.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
